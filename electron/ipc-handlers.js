@@ -719,6 +719,13 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
     });
     try {
       const result = await installer.install(version, { tool });
+      // 安装后配置守护结果（profile 配置被破坏时已自动从备份恢复）
+      if (result && Array.isArray(result.configRestored) && result.configRestored.length) {
+        writeLog('warn', '配置文件已从备份恢复: ' + result.configRestored.join(', '));
+      }
+      if (result && Array.isArray(result.configProblemsRemaining) && result.configProblemsRemaining.length) {
+        writeLog('warn', '配置校验仍异常（无备份可恢复）: ' + result.configProblemsRemaining.map((p) => `${p.file} - ${p.reason}`).join('; '));
+      }
       // 记录安装/升级后的版本（与 switch-version 保持一致，保证版本管理页记录完整）
       if (result && result.version) {
         try {
@@ -733,6 +740,13 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
         } catch (e) {
           console.warn('[dsh-manager] 记录安装版本失败:', e?.message);
         }
+        // 安装/升级后同步 profile 内官方 bundle 副本版本（旧副本会遮蔽全局新版，
+        // 与新核心不兼容时 loader 禁用 web-startup 等行 → 启动失败）
+        try {
+          const { syncProfileBundlesFromGlobal } = await loadCore();
+          const sync = await syncProfileBundlesFromGlobal('web');
+          writeLog('info', 'profile bundle 同步: ' + (sync?.summary || ''));
+        } catch (e) { writeLog('warn', 'profile bundle 同步异常: ' + (e?.message || e)); }
       }
       return result;
     } catch (error) {
@@ -1308,7 +1322,7 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
 
       // ①.5 修复依赖完整性：profile 缺失模块（如 shiki）从全局副本补齐；
       //      全局安装自身缺失（如 js-yaml）在全局目录内 npm install 恢复
-      const { repairProfileFromGlobal, repairGlobalDSHInstall, copyModuleToProfile, repairProfileDependencies, repairLinkPluginHostDeps } = await loadCore();
+      const { repairProfileFromGlobal, repairGlobalDSHInstall, copyModuleToProfile, repairProfileDependencies, repairLinkPluginHostDeps, syncProfileBundlesFromGlobal } = await loadCore();
       let depFix = { repaired: [], failed: [], skipped: [], summary: '' };
       let globalFix = { fixed: [], failed: [], summary: '' };
       let linkFix = { checked: [], injected: [], skipped: [], failed: [], summary: '' };
@@ -1343,6 +1357,16 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
             moduleFix.failed.push({ id, error: mErr?.message || String(mErr) });
           }
         }
+      }
+
+      // ①.6.5 bundle 版本对齐：profile 内 @deepseek-ai bundle 副本与全局 DSH 版本漂移时
+      //      用全局副本覆盖（旧副本遮蔽新版 → loader 禁用 web-startup → 启动失败）
+      let bundleSync = null;
+      try {
+        bundleSync = await syncProfileBundlesFromGlobal('web');
+        writeLog('info', 'profile bundle 同步: ' + (bundleSync?.summary || ''));
+      } catch (bErr) {
+        bundleSync = { synced: [], failed: [], summary: 'profile bundle 同步异常: ' + (bErr?.message || bErr) };
       }
 
       // ①.7 兜底：profile 依赖树重建（按锁文件整体重建）
@@ -1492,6 +1516,12 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
     });
     try {
       const result = await installer.switchVersion(version);
+      // 把切换过程中的告警（配置备份/恢复、Node 兼容性、卸载残留）回显到进度日志
+      if (win && !win.isDestroyed() && Array.isArray(result?.warnings)) {
+        for (const message of result.warnings) {
+          win.webContents.send('dsh:switch-version-progress', { level: 'warn', message });
+        }
+      }
       // 记录切换后的版本（含安装路径，供检测兜底与诊断）
       const vm = new DSHVersionManager();
       let dshPath = null;
@@ -1500,6 +1530,17 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
         dshPath = await getDSHPath();
       } catch (e) { console.warn('[dsh-manager] ignored error:', e?.message || e); }
       if (result.newVersion) await vm.recordVersion(result.newVersion, dshPath);
+      // 切换版本后同步 profile 内官方 bundle 副本版本（旧副本遮蔽全局新版 →
+      // loader 禁用 web-startup 等行 → "required plugins did not activate"）
+      if (result && result.success && !result.skipped) {
+        try {
+          const { syncProfileBundlesFromGlobal } = await loadCore();
+          const sync = await syncProfileBundlesFromGlobal('web');
+          if (win && !win.isDestroyed()) {
+            win.webContents.send('dsh:switch-version-progress', { level: 'info', message: 'profile bundle 同步: ' + (sync?.summary || '') });
+          }
+        } catch (e) { console.warn('[dsh-manager] profile bundle 同步异常:', e?.message || e); }
+      }
       return result;
     } catch (error) {
       // 切换失败：进度回显失败原因

@@ -6,11 +6,13 @@
  */
 
 import { execa } from 'execa';
-import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, renameSync } from 'node:fs';
-import { join, dirname, delimiter } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, renameSync, copyFileSync } from 'node:fs';
+import { join, dirname, basename, delimiter } from 'node:path';
 import { DSHError, DSHErrorCodes } from './errors.js';
 import { DSH_PATHS, DSH_PACKAGE_NAME, isDSHInstalled, getDSHVersion, getDSHPath, resolveDSHCommand, listDSHVersions, buildCommandEnv, compareDSHVersions } from './dsh-utils.js';
-import { requireNodeAndNpm } from './env-check.js';
+import { requireNodeAndNpm, checkNode } from './env-check.js';
+import { meetsMinNodeVersion, parseNodeVersion, getNodeUpgradeHint, MIN_NODE_VERSION } from './node-requirement.js';
+import { parseYAML } from './yaml-utils.js';
 
 /**
  * 安装器配置
@@ -76,11 +78,24 @@ export class DSHInstaller {
       }
     }
 
+    // Node 版本门槛提示：低于门槛时安装仍可完成，但装完起不来，
+    // 提前在日志中说明原因，避免用户误判为"安装损坏"
+    try {
+      const node = await checkNode();
+      const nodeVersion = node && node.installed ? node.version : process.version;
+      if (!meetsMinNodeVersion(nodeVersion)) {
+        this._log(`当前 Node.js ${nodeVersion} 低于 DSH 最低要求 ${MIN_NODE_VERSION}，安装后可能无法启动。${getNodeUpgradeHint()}`, 'warn');
+      }
+    } catch (e) { console.warn('[dsh-manager] Node 版本检测失败:', e?.message); }
+
     // 检查是否已安装
     const alreadyInstalled = await isDSHInstalled();
+    let configBackup = null;
     if (alreadyInstalled) {
       const currentVersion = await getDSHVersion();
       this._log(`DSH ${currentVersion} 已安装`);
+      // 升级/重装会改动 profile 依赖链路，先备份用户配置，失败后可回退
+      configBackup = this._backupProfileConfigs('upgrade');
     }
 
     // 尝试的安装工具列表
@@ -93,7 +108,9 @@ export class DSHInstaller {
     for (const t of tools) {
       try {
         const result = await this._installWithTool(version, t);
-        return { ...result, tool: t };
+        // 安装后校验 profile 配置；被损坏时用备份就地恢复，避免"装成功但起不来"
+        const guard = this._guardProfileConfigs(configBackup);
+        return { ...result, tool: t, ...guard, backupDir: configBackup?.dir || null };
       } catch (error) {
         errors.push({ tool: t, message: error.message });
         this._log(`${t} 安装尝试失败: ${error.message}`, 'warn');
@@ -329,22 +346,70 @@ export class DSHInstaller {
     const oldVersion = await getDSHVersion();
     this._log(`当前版本: ${oldVersion || '未安装'}`);
 
+    // 升级前先校验 Node 门槛：装完跑不起来等于把可用环境换成不可用环境
+    await this._requireNodeForSwitch(null);
+
     const result = await this.install('latest');
     return {
       success: result.success,
       oldVersion,
       newVersion: result.version,
+      warnings: result.warnings || [],
+      configRestored: result.configRestored || [],
+      configProblems: result.configProblems || [],
+      backupDir: result.backupDir || null,
     };
   }
 
   /**
    * 切换 DSH 版本
+   *
+   * 切换的实际动作是"卸载旧版 → 安装新版"，破坏面最大，因此按以下顺序加固：
+   * ① 目标版本与当前版本一致时直接返回（避免不必要的卸载重装）；
+   * ② Node 门槛不达标时在卸载**之前**中止，防止"旧版已删、新版起不来"；
+   * ③ 卸装前备份 profile 配置（cordis.patch.yml / package.json / pnpm-lock.yaml）；
+   * ④ 安装成功后校验配置结构，发现损坏就地用备份恢复；
+   * ⑤ 安装失败回滚旧版本，并无论如何把配置恢复到切换前状态。
    * @param {string} version - 目标版本
-   * @returns {Promise<{success: boolean, oldVersion: string|null, newVersion: string}>}
+   * @returns {Promise<{success: boolean, oldVersion: string|null, newVersion: string|null, warnings?: string[], skipped?: boolean}>}
    */
   async switchVersion(version) {
     const oldVersion = await getDSHVersion();
-    this._log(`版本切换: ${oldVersion || '未安装'} → ${version}`);
+    const target = String(version || '').trim();
+    const warnings = [];
+    if (!target) {
+      throw new DSHError(DSHErrorCodes.DSH_INSTALL_FAILED, '未指定目标版本，已中止版本切换');
+    }
+
+    // ① 幂等：同一版本不重复卸载重装
+    if (oldVersion && target === oldVersion) {
+      const message = `目标版本 ${target} 与当前版本一致，已跳过卸载/重装`;
+      this._log(message, 'info');
+      return {
+        success: true,
+        oldVersion,
+        newVersion: oldVersion,
+        skipped: true,
+        warnings: [message],
+        configRestored: [],
+        configProblems: [],
+        backupDir: null,
+      };
+    }
+
+    // ② Node 门槛前置校验（在任何破坏性操作之前）
+    const node = await this._requireNodeForSwitch(/^\d+\.\d+/.test(target) ? target : null);
+
+    // ③ 配置备份
+    const backup = this._backupProfileConfigs('switch-' + target);
+    if (backup.errors.length) {
+      warnings.push(...backup.errors.map((e) => `配置备份告警: ${e}`));
+    }
+    if (!backup.dir) {
+      warnings.push('未找到可备份的 profile 配置（可能是全新环境），切换将不带配置回退');
+    }
+
+    this._log(`版本切换: ${oldVersion || '未安装'} → ${target}`);
 
     // 先卸载旧版本；卸载失败不阻断切换——
     // 残留的损坏目录会由安装流程的 _cleanupBrokenGlobalDSH 识别并清理，
@@ -353,23 +418,56 @@ export class DSHInstaller {
       await this.uninstall();
     } catch (error) {
       this._log(`旧版本卸载失败（残留目录将由安装流程清理）: ${error.message}`, 'warn');
+      warnings.push(`旧版本卸载未干净: ${error.message}`);
     }
-    // 安装指定版本（失败时回滚到旧版本）
+
+    // 安装指定版本（失败时回滚到旧版本并恢复配置）
     try {
-      const result = await this.install(version);
+      const result = await this.install(target);
+      // ④ 安装后配置结构校验 + 就地恢复
+      const guard = this._guardProfileConfigs(backup);
+      if (guard.configRestored.length) {
+        const message = `检测到配置损坏，已从备份恢复: ${guard.configRestored.map((f) => basename(f)).join(', ')}`;
+        this._log(message, 'warn');
+        warnings.push(message);
+      }
+      if (guard.configProblemsRemaining?.length) {
+        const message = `配置校验仍有异常（无备份可恢复）: ${guard.configProblemsRemaining.map((p) => `${p.file} - ${p.reason}`).join('; ')}`;
+        this._log(message, 'warn');
+        warnings.push(message);
+      }
       return {
         success: result.success,
         oldVersion,
         newVersion: result.version,
+        nodeVersion: node.version,
+        warnings,
+        configRestored: guard.configRestored,
+        configProblems: guard.configProblems,
+        backupDir: backup.dir,
       };
     } catch (error) {
       this._log(`版本切换失败，尝试恢复旧版本 ${oldVersion}...`, 'warn');
-      try {
-        await this.install(oldVersion);
-        this._log(`已恢复旧版本 ${oldVersion}`, 'info');
-      } catch (restoreError) {
-        this._log(`恢复旧版本失败: ${restoreError.message}。DSH 当前可能已卸载。`, 'error');
+      let rolledBack = false;
+      if (oldVersion) {
+        try {
+          await this.install(oldVersion);
+          rolledBack = true;
+          this._log(`已恢复旧版本 ${oldVersion}`, 'info');
+        } catch (restoreError) {
+          this._log(`恢复旧版本失败: ${restoreError.message}。DSH 当前可能已卸载。`, 'error');
+        }
+      } else {
+        this._log('切换前未检测到已安装版本，跳过回滚', 'warn');
       }
+      // ⑤ 无论回滚结果如何，尽量把配置恢复到切换前
+      const restored = this._restoreProfileConfigs(backup);
+      if (restored.length) {
+        this._log(`已从备份恢复 ${restored.length} 个配置文件`, 'info');
+      }
+      error.rolledBack = rolledBack;
+      error.configRestored = restored;
+      error.backupDir = backup.dir;
       throw error;
     }
   }
@@ -681,5 +779,283 @@ export class DSHInstaller {
   async _getDSHPath() {
     // 复用 dsh-utils 的共享实现，避免重复
     return getDSHPath();
+  }
+
+  /**
+   * 校验当前 Node.js 是否满足 DSH 运行门槛（升级/切换前置）
+   *
+   * 版本切换会先卸载再安装，Node 不达标时切换必然失败但旧版已被删，
+   * 属于"越修越坏"的典型路径，因此必须在任何破坏性步骤之前拦住。
+   * @param {string|null} targetVersion - 目标 DSH 版本（用于附加兼容性提示）
+   * @returns {Promise<{version: string, source: string}>}
+   * @private
+   */
+  async _requireNodeForSwitch(targetVersion) {
+    let node = null;
+    try {
+      node = await checkNode();
+    } catch (e) {
+      console.warn('[dsh-manager] Node 版本检测失败:', e?.message);
+    }
+    const version = node && node.installed && node.version ? node.version : process.version;
+    if (!meetsMinNodeVersion(version)) {
+      throw new DSHError(
+        DSHErrorCodes.DSH_INSTALL_FAILED,
+        `当前 Node.js ${version} 低于 DSH 最低要求 ${MIN_NODE_VERSION}，已中止${targetVersion ? `切换到 ${targetVersion}` : '升级'}，现有安装未做任何改动。${getNodeUpgradeHint()}`
+      );
+    }
+    // DSH 0.2.x 起入口使用 import.meta.main（Node >= 24 才支持），低于 24 仅提示不阻断
+    if (targetVersion && /^\d+\.\d+/.test(targetVersion)) {
+      const { major } = parseNodeVersion(version);
+      if (major < 24 && compareDSHVersions(targetVersion, '0.2.0') >= 0) {
+        this._log(`提示：DSH ${targetVersion} 入口使用 import.meta.main（需 Node >= 24），当前 Node ${version} 可能无法启动，建议先升级 Node 再切换`, 'warn');
+      }
+    }
+    return { version, source: (node && node.source) || 'process' };
+  }
+
+  /**
+   * 本地时间戳（备份目录名用，避免中文与非法路径字符）
+   * @returns {string} 如 20261210-160412
+   * @private
+   */
+  _timestamp() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+
+  /**
+   * 备份 DSH 用户配置（机器级 cordis.patch.yml + 各 profile 的关键文件）
+   *
+   * 升级/切换版本会重写 profile 依赖链路（package.json / pnpm-lock.yaml），
+   * 而 cordis.patch.yml 承载模型与插件配置，一旦被剥坏，用户侧的损失是
+   * "DSH 无法启动 + 模型配置丢失"。因此每次破坏性操作前先做一份快照。
+   * @param {string} tag - 备份用途标记（switch-<版本> / upgrade）
+   * @returns {{dir: string|null, files: Array<{src: string, dest: string}>, errors: string[]}}
+   * @private
+   */
+  _backupProfileConfigs(tag) {
+    const files = [];
+    const errors = [];
+    const names = ['cordis.patch.yml', 'package.json', 'pnpm-lock.yaml'];
+    const dest = join(DSH_PATHS.managerDir, 'config-backup', `${this._timestamp()}-${String(tag || 'snapshot').replace(/[^\w.-]+/g, '_')}`);
+    const candidates = [join(DSH_PATHS.home, 'cordis.patch.yml')];
+    try {
+      if (existsSync(DSH_PATHS.profiles)) {
+        for (const entry of readdirSync(DSH_PATHS.profiles, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          for (const name of names) {
+            candidates.push(join(DSH_PATHS.profiles, entry.name, name));
+          }
+        }
+      }
+    } catch (e) {
+      errors.push(`扫描 profile 失败: ${e.message}`);
+    }
+
+    for (const src of candidates) {
+      try {
+        if (!existsSync(src)) continue;
+        const rel = src.startsWith(DSH_PATHS.home)
+          ? src.slice(DSH_PATHS.home.length).replace(/^[\\/]+/, '')
+          : basename(src);
+        const out = join(dest, rel);
+        mkdirSync(dirname(out), { recursive: true });
+        copyFileSync(src, out);
+        files.push({ src, dest: out });
+      } catch (e) {
+        errors.push(`${src}: ${e.message}`);
+      }
+    }
+
+    if (files.length) {
+      this._pruneConfigBackups();
+      this._log(`已备份 ${files.length} 个配置文件到 ${dest}`, 'info');
+      return { dir: dest, files, errors };
+    }
+    if (errors.length) {
+      this._log(`配置备份失败: ${errors[0]}`, 'warn');
+    }
+    return { dir: null, files, errors };
+  }
+
+  /**
+   * 轮转配置备份目录：只保留最近 N 份
+   *
+   * 每次升级/切换都会新建 `config-backup/<时间戳>-<tag>/`，长期使用会无限累积。
+   * 只处理严格符合 `YYYYMMDD-HHMMSS-<tag>` 命名的子目录，其余内容一律不触碰。
+   * @param {number} [keep=20] - 保留份数
+   * @returns {string[]} 已清理的目录名
+   * @private
+   */
+  _pruneConfigBackups(keep = 20) {
+    const base = join(DSH_PATHS.managerDir, 'config-backup');
+    if (!existsSync(base)) return [];
+    let names = [];
+    try {
+      names = readdirSync(base, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && /^\d{8}-\d{6}-[\w.-]+$/.test(e.name))
+        .map((e) => e.name)
+        .sort(); // 定宽时间戳前缀，字典序即时间序
+    } catch (e) {
+      console.warn('[dsh-manager] 扫描配置备份目录失败:', e?.message);
+      return [];
+    }
+    const victims = names.slice(0, Math.max(0, names.length - keep));
+    const removed = [];
+    for (const name of victims) {
+      const target = join(base, name);
+      if (dirname(target) !== base) continue; // 确保只删 config-backup 的直接子目录
+      try {
+        rmSync(target, { recursive: true, force: true });
+        removed.push(name);
+      } catch (e) {
+        console.warn('[dsh-manager] 清理旧配置备份失败:', e?.message);
+      }
+    }
+    if (removed.length) {
+      this._log(`已清理 ${removed.length} 份过期配置备份（保留最近 ${keep} 份）`, 'info');
+    }
+    return removed;
+  }
+
+  /**
+   * 从备份恢复配置文件
+   * @param {{dir: string|null, files: Array<{src: string, dest: string}>}|null} backup
+   * @param {string[]} [onlyFiles] - 仅恢复指定源路径（缺省恢复全部）
+   * @returns {string[]} 已恢复的源文件路径列表
+   * @private
+   */
+  _restoreProfileConfigs(backup, onlyFiles) {
+    const restored = [];
+    if (!backup || !Array.isArray(backup.files) || !backup.files.length) return restored;
+    const filter = Array.isArray(onlyFiles) && onlyFiles.length ? new Set(onlyFiles) : null;
+    for (const item of backup.files) {
+      if (filter && !filter.has(item.src)) continue;
+      try {
+        mkdirSync(dirname(item.src), { recursive: true });
+        copyFileSync(item.dest, item.src);
+        restored.push(item.src);
+      } catch (e) {
+        this._log(`恢复配置失败 ${item.src}: ${e.message}`, 'warn');
+      }
+    }
+    if (restored.length) {
+      this._log(`已从备份恢复 ${restored.length} 个配置文件: ${restored.map((f) => basename(f)).join(', ')}`, 'info');
+    }
+    return restored;
+  }
+
+  /**
+   * 校验单个 patch 文本的结构完整性
+   *
+   * 只做"可安全判定"的检查，不做语义猜测：
+   * ① 顶层条目必须存在（文件被截断时会出现"只有注释"或空文件）；
+   * ② 每个顶层「- 」条目必须至少带 id / name / include / insert 之一，
+   *    用于识别 2026-12-04 事故那类"只删掉 `- id:` 行、留下悬空配置块"的剥坏形态；
+   * ③ 能被内置 YAML 解析器解析出非空结构。
+   * @param {string} text - 文件内容
+   * @returns {string|null} 问题描述；null 表示通过
+   * @private
+   */
+  _inspectPatchText(text) {
+    const raw = String(text || '').split(/\r?\n/);
+    const lines = [];
+    raw.forEach((t, idx) => {
+      if (t.trim() && !t.trim().startsWith('#')) lines.push({ no: idx + 1, text: t });
+    });
+    if (!lines.length) return null; // 空文件 / 纯注释：视为合法
+
+    // 顶层条目：零缩进的「- 内容」或「- 单独一行」（后者是块式写法，内容在缩进子行）
+    const ENTRY_HEAD = /^-(?:[ \t]+\S|[ \t]*$)/;
+    let entries = 0;
+    const brokenLines = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].text;
+      if (!ENTRY_HEAD.test(line)) { i++; continue; }
+      entries++;
+      const head = line.replace(/^-[ \t]*/, '').trim();
+      let hasKey = /^(id|name|include|insert)\s*:/.test(head);
+      let j = i + 1;
+      while (j < lines.length && !ENTRY_HEAD.test(lines[j].text) && !/^\S/.test(lines[j].text)) {
+        if (/^[ \t]{2}(id|name|include|insert)\s*:/.test(lines[j].text)) hasKey = true;
+        j++;
+      }
+      if (!hasKey) brokenLines.push(lines[i].no);
+      i = j;
+    }
+
+    // 注意：`[]`（空清单）是合法写法（机器级 patch 常见），不能因"没有条目"判为异常
+    if (brokenLines.length) {
+      return `第 ${brokenLines.slice(0, 5).join(' / ')} 行的顶层条目缺少 id/name/include 字段（疑似悬空条目）`;
+    }
+    let parsed;
+    try {
+      parsed = parseYAML(text);
+    } catch (e) {
+      return `YAML 解析失败: ${e.message}`;
+    }
+    if (parsed === null || parsed === undefined) return 'YAML 解析结果为空';
+    if (typeof parsed !== 'object') {
+      return `顶层结构不是列表/映射（解析为 ${typeof parsed}），无法作为 patch 使用`;
+    }
+    if (entries && !Array.isArray(parsed)) {
+      return `顶层存在「- 」条目但解析结果不是列表（实际为 ${Array.isArray(parsed) ? 'list' : 'mapping'}）`;
+    }
+    return null;
+  }
+
+  /**
+   * 校验全部 profile（含机器级）的 cordis.patch.yml
+   * @returns {Array<{file: string, reason: string}>} 问题清单（空数组表示全部通过）
+   * @private
+   */
+  _inspectProfileConfigs() {
+    const problems = [];
+    const targets = [join(DSH_PATHS.home, 'cordis.patch.yml')];
+    try {
+      if (existsSync(DSH_PATHS.profiles)) {
+        for (const entry of readdirSync(DSH_PATHS.profiles, { withFileTypes: true })) {
+          if (entry.isDirectory()) targets.push(join(DSH_PATHS.profiles, entry.name, 'cordis.patch.yml'));
+        }
+      }
+    } catch (e) {
+      console.warn('[dsh-manager] 扫描 profile 配置失败:', e?.message);
+    }
+    for (const file of targets) {
+      if (!existsSync(file)) continue;
+      try {
+        const reason = this._inspectPatchText(readFileSync(file, 'utf-8'));
+        if (reason) problems.push({ file, reason });
+      } catch (e) {
+        problems.push({ file, reason: `读取失败: ${e.message}` });
+      }
+    }
+    return problems;
+  }
+
+  /**
+   * 安装完成后守护 profile 配置：校验 → 就地恢复 → 复核
+   * @param {{dir: string|null, files: Array<{src: string, dest: string}>}|null} backup
+   * @returns {{configProblems: Array, configRestored: string[], configProblemsRemaining: Array}}
+   * @private
+   */
+  _guardProfileConfigs(backup) {
+    const problems = this._inspectProfileConfigs();
+    if (!problems.length) {
+      return { configProblems: [], configRestored: [], configProblemsRemaining: [] };
+    }
+    for (const p of problems) {
+      this._log(`配置校验未通过: ${p.file} —— ${p.reason}`, 'warn');
+    }
+    const restored = this._restoreProfileConfigs(backup, problems.map((p) => p.file));
+    // 恢复不等于修好（备份本身也可能已损坏），恢复后再复核一次
+    const remaining = this._inspectProfileConfigs();
+    for (const p of remaining) {
+      this._log(`配置仍异常: ${p.file} —— ${p.reason}`, 'warn');
+    }
+    return { configProblems: problems, configRestored: restored, configProblemsRemaining: remaining };
   }
 }

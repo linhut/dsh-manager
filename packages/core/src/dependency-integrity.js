@@ -482,6 +482,79 @@ export async function repairAllProfiles(options) {
 }
 
 /**
+ * 同步 profile 内官方 bundle 副本的版本（对齐全局 DSH 安装）。
+ *
+ * 背景：profile node_modules 里的 @deepseek-ai/dsh-web-app / dsh-base 等旧副本会
+ * 遮蔽全局新版（模块解析先命中 profile 本地目录）。全局 DSH 升级后若不同步，
+ * 旧副本与新核心版本不满足彼此 requirements，loader 直接禁用 web-startup 等行，
+ * 导致 webserver/connection 两个 required 插件等待 webStartup 服务失败，
+ * 启动报 "2 required plugins did not activate"（2026-11-23 与 12-03 两次升级后均复现）。
+ *
+ * 只同步 dsh.profile.bundles 中声明的 @deepseek-ai/* 包；link 插件 / 用户插件 /
+ * 第三方包一律不触碰。覆盖前把旧目录备份到 profile 的 _bak-bundle-sync/ 下。
+ * @param {string} profile - profile 名称（如 'web'）
+ * @param {object} [options] - { dryRun?: boolean, onProgress?: (msg, level) => void }
+ * @returns {Promise<{synced: Array, skipped: Array, failed: Array, summary: string}>}
+ */
+export async function syncProfileBundlesFromGlobal(profile, options) {
+  if (profile === undefined) profile = "web";
+  validateProfileName(profile);
+  if (options === undefined) options = {};
+  const { dryRun = false, onProgress } = options;
+  const log = (msg, level) => { if (onProgress) onProgress(msg, level || "info"); };
+  const result = { synced: [], skipped: [], failed: [], summary: "" };
+  const pd = join(DSH_PATHS.profiles, profile);
+  const pkgFile = join(pd, "package.json");
+  if (!existsSync(pkgFile)) { result.summary = "profile 无 package.json，跳过同步"; return result; }
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(pkgFile, "utf-8")); }
+  catch (err) { result.summary = "package.json 解析失败，跳过同步"; return result; }
+  const bundles = (manifest.dsh && manifest.dsh.profile && Array.isArray(manifest.dsh.profile.bundles))
+    ? manifest.dsh.profile.bundles
+    : [];
+  const globalNm = await getGlobalDSHNodeModules();
+  if (!globalNm) { result.summary = "全局 DSH 未识别，跳过同步"; return result; }
+  const nmRoot = join(pd, "node_modules");
+  for (const name of bundles) {
+    // 只同步官方 @deepseek-ai 包；link:/用户/第三方插件不触碰
+    if (!name || typeof name !== "string" || !name.startsWith("@deepseek-ai/")) continue;
+    const localDir = join(nmRoot, name);
+    const globalDir = join(globalNm, name);
+    let globalVer = null;
+    try { globalVer = JSON.parse(readFileSync(join(globalDir, "package.json"), "utf-8")).version || null; }
+    catch { globalVer = null; }
+    if (!globalVer || !existsSync(globalDir)) { result.skipped.push({ name, reason: "全局无该包副本" }); continue; }
+    if (!existsSync(join(localDir, "package.json"))) { result.skipped.push({ name, reason: "profile 未安装本地副本（依赖解析走全局），无需同步" }); continue; }
+    // link / symlink 安装的包绝不动（如 dsh-stock-terminal 用 link: 声明）
+    try { if (lstatSync(localDir).isSymbolicLink()) { result.skipped.push({ name, reason: "symlink 安装，跳过" }); continue; } }
+    catch { /* lstat 失败按普通目录处理 */ }
+    const localPkg = getPackageJson(nmRoot, name);
+    const localVer = localPkg && localPkg.version ? localPkg.version : null;
+    if (localVer === globalVer) { result.skipped.push({ name, reason: "版本一致 (" + localVer + ")" }); continue; }
+    log("同步 " + name + ": " + (localVer || "?") + " → " + globalVer, "info");
+    if (dryRun) { result.synced.push({ name, from: localVer, to: globalVer, action: "[dry-run] copy from global" }); continue; }
+    try {
+      // 备份旧目录（失败不阻断同步）
+      let backup = null;
+      try {
+        backup = join(pd, "_bak-bundle-sync", name.replace(/[\\/]+/g, "_") + "-" + (localVer || "unknown") + "-" + Date.now());
+        mkdirSync(dirname(backup), { recursive: true });
+        cpSync(localDir, backup, { recursive: true });
+      } catch (bErr) { backup = null; console.warn("[dsh-manager] bundle 备份失败:", bErr?.message); }
+      rmSync(localDir, { recursive: true, force: true });
+      cpSync(globalDir, localDir, { recursive: true, force: true });
+      result.synced.push({ name, from: localVer, to: globalVer, action: "copied from global", backup: backup || undefined });
+    } catch (err) {
+      result.failed.push({ name, error: err.message || String(err) });
+    }
+  }
+  result.summary = result.synced.length
+    ? "已同步 " + result.synced.map((s) => s.name + " " + (s.from || "?") + "→" + s.to).join(", ")
+    : "bundle 版本一致，无需同步";
+  return result;
+}
+
+/**
  * 在 profile 依赖树中定位一个包的真实目录（多级查找，兼容 npm hoisted / pnpm 严格布局）。
  * 查找顺序：
  *   ① profile 顶层 node_modules/<pkg>（npm hoisted 布局；symlink 会 realpath 到 .pnpm 真实目录）

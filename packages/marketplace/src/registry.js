@@ -47,6 +47,108 @@ function extractPkgNameFromPath(p) {
 }
 
 /**
+ * 从 cordis.patch.yml 的行数组中提取"插件候选"：只读顶层条目的直接字段，
+ * 绝不把 `config:` 子树里的值（模型名、显示名等）当成插件。
+ *
+ * patch 文件是"顶层 YAML 序列"，每个条目以零缩进的 `- ` 起头，条目字段缩进 2 格；
+ * `config:` 子树缩进 ≥ 4。条目的形态：
+ *   - id: <loader id>            （override/disable 条目，id 是 loader entry，非包名）
+ *       name: '<包名>'            （name 才是 npm 包名，候选以 name 优先）
+ *       config: { ... }           （子树，忽略）
+ *   - insert:                     （插入列表块）
+ *       - id: <id>
+ *         name: '<包名>'
+ *   - include: <包名>             （单行）
+ *   - <裸包名>                     （单行简写）
+ *
+ * 历史缺陷（2026-12-04）：此前逐行匹配任意缩进的 `name:`，把 llm-pi-ai 配置里的模型名
+ * （`name: glm-5.3`）当成"已注册但未安装"的插件，fixInvalidPlugins 随即
+ * `dsh plugin remove` + cleanupPatchEntries，把 patch 文件剥坏（只删 `- id:` 行留下悬空
+ * `name:`），DSH 因 YAML 解析失败无法启动，自愈陷入"修复→重启失败→再修复"死循环。
+ *
+ * 判定规则：
+ *   1. 只在零缩进 `- ` 起头的条目上工作；
+ *   2. 候选取条目头（`- id:`/`- include:`/裸值）或缩进 2 的直接字段 `id`/`name`；
+ *   3. `- insert:` / `- include:`（无值）块：其缩进 4 的 `- ` 子项是真正的插件，
+ *      子项的 `id:`/`name:` 缩进 6；config: 子树里（缩进 ≥ 4 且不是 insert 块）一律不读。
+ *   4. 候选值必须形如包名：`[A-Za-z0-9@][\w@./-]*`，排除含冒号、空格、`.3` 这类
+ *      版本号特征的值（模型名如 `glm5.3-flash` 仍会通过形态校验，所以关键在缩进层级，
+ *      形态校验只是第二道闸）。
+ *
+ * @param {string[]} lines - patch 文件按行拆分
+ * @returns {Array<{id: string, source: string}>}
+ */
+function extractPatchEntryIds(lines) {
+  const out = [];
+  const push = (id, source) => {
+    const v = (id || '').replace(/^['"]|['"]$/g, '').trim();
+    if (v && !out.some(o => o.id === v)) out.push({ id: v, source });
+  };
+  const IDENT = String.raw`[A-Za-z0-9@][\w@./-]*`;
+  const stripQuotes = (s) => (s || '').replace(/^['"]|['"]$/g, '').trim();
+
+  let i = 0;
+  let n = lines.length;
+  while (i < n) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const isTopEntry = /^-\s*\S/.test(line) && !/^\s/.test(line);
+    if (!isTopEntry || trimmed.startsWith('#')) { i++; continue; }
+
+    // ---- 条目头解析 ----
+    const headM = /^-\s*(include|insert|id)\s*:\s*(.*)$/.exec(line);
+    const headKey = headM ? headM[1] : '';
+    const headVal = stripQuotes(headM ? headM[2] : line.replace(/^-\s*/, ''));
+    i++;
+
+    if (headKey === 'insert' || headKey === 'include') {
+      if (headVal) { push(headVal, `patch ${headKey}`); }
+      // 无值块头：向下扫缩进 4 的子项 `- id:`/`- <包名>`，字段缩进 6
+      while (i < n && /^\s/.test(lines[i])) {
+        const child = lines[i];
+        const cm = /^ {4}-\s*(?:id\s*:\s*)?(.*)$/.exec(child);
+        if (cm) {
+          // 子项可能是 `- id: xxx` 或 `- xxx`，名字也可能在缩进 6 的 `name:` 字段
+          const cv = stripQuotes(cm[1]);
+          if (/^[\w@][\w@./-]*$/.test(cv)) push(cv, 'patch include 列表');
+          let j = i + 1;
+          let nameField = '';
+          while (j < n && /^ {6}\w/.test(lines[j])) {
+            const nm = /^ {6}name\s*:\s*(.+)$/.exec(lines[j]);
+            if (nm) nameField = stripQuotes(nm[1]);
+            j++;
+          }
+          if (nameField) push(nameField, 'patch include 列表');
+          i = j;
+          continue;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    // ---- 普通 override 条目：收集缩进 2 的直接字段，跳过 config 子树 ----
+    let directId = headKey === 'id' ? headVal : '';
+    let directName = '';
+    let headBare = headKey === '' ? headVal : '';
+    while (i < n && /^\s/.test(lines[i])) {
+      const l = lines[i];
+      if (/^ {2}id\s*:\s*(.+)$/.test(l)) directId = stripQuotes(/^ {2}id\s*:\s*(.+)$/.exec(l)[1]);
+      else if (/^ {2}name\s*:\s*(.+)$/.test(l)) directName = stripQuotes(/^ {2}name\s*:\s*(.+)$/.exec(l)[1]);
+      // 其余缩进 2 字段（config: / disabled: 等）与缩进 ≥ 4 子树：不读
+      i++;
+    }
+    // 候选优先级：直接字段 name（npm 包名） > 条目头裸包名 > 直接字段 id
+    // （id 是 loader entry 名，如 ui-skin-stock，不一定等于包名；仅作兜底）
+    const cand = directName || headBare || directId;
+    if (cand && new RegExp(`^${IDENT}$`).test(cand)) {
+      push(cand, directName ? 'patch insert name' : headBare ? 'patch entry' : 'patch id');
+    }
+  }
+  return out;
+}
+
+/**
  * 防御式解析 `npm view <pkg> version --json` 的输出为版本字符串。
  * npm 输出通常是 JSON 字符串字面量 `"1.2.3"`，但某些 registry/错误场景下可能输出
  * JSON 对象（`{"version":"1.2.3"}`）、纯文本或空值。直接 `JSON.parse(...).replace`
@@ -897,10 +999,7 @@ export class PluginRegistry {
       }
 
       // ③ cordis.patch.yml 中的 insert / include 条目（profile 级 + 机器级）
-      // 逐行解析，覆盖多种写法：
-      //   - insert: / include: 单行（- include: <id>）
-      //   - insert: / include: 多行子列表（- include: \n   - <id>）
-      //   - name: <id>（insert 条目标记）
+      // 只读顶层条目的直接字段，不进入 config: 子树（见 extractPatchEntryIds 的说明）。
       const patchFiles = [
         join(profilesDir, profile, 'cordis.patch.yml'),
         join(DSH_HOME(), 'cordis.patch.yml'), // 机器级，对所有 profile 生效
@@ -909,31 +1008,9 @@ export class PluginRegistry {
         if (!existsSync(patchFile)) continue;
         try {
           const patchLines = readFileSync(patchFile, 'utf-8').split(/\r?\n/);
-          let inIncludeBlock = false;
-          for (const rawLine of patchLines) {
-            const line = rawLine.trim();
-            if (!line) continue;
-            // 进入 include/insert 块（单行或多行形式）
-            if (/^-\s*(include|insert)\s*:\s*$/.test(line)) { inIncludeBlock = true; continue; }
-            if (/^-\s*(?:include|insert)\s*:\s*(\S+)\s*$/.test(line)) {
-              const id = line.replace(/^-\s*(?:include|insert)\s*:\s*/, '').replace(/['"]/g, '').trim();
-              if (id && !isSystemComponent(id) && !candidates.has(id)) candidates.set(id, 'patch include/insert');
-              inIncludeBlock = false;
-              continue;
-            }
-            // 块内的子列表项（多行 include 列表）与 name: 标记
-            if (inIncludeBlock && /^-\s*(\S+)\s*$/.test(line)) {
-              const id = line.replace(/^-\s*/, '').replace(/['"]/g, '').trim();
-              if (id && !isSystemComponent(id) && !candidates.has(id)) candidates.set(id, 'patch include 列表');
-              continue;
-            }
-            const nameMatch = /^name:\s*['"]?([^'"\n]+)['"]?\s*$/.exec(line);
-            if (nameMatch) {
-              const id = nameMatch[1].trim();
-              if (id && !isSystemComponent(id) && !candidates.has(id)) candidates.set(id, 'patch insert name');
-            }
-            // 缩进恢复 → 离开块
-            if (!/^\s/.test(rawLine) && !line.startsWith('-')) inIncludeBlock = false;
+          for (const found of extractPatchEntryIds(patchLines)) {
+            const { id, source } = found;
+            if (id && !isSystemComponent(id) && !candidates.has(id)) candidates.set(id, source);
           }
         } catch (e) { console.warn('[dsh-manager] ignored error:', e?.message || e); }
       }

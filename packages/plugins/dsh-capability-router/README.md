@@ -61,11 +61,11 @@ Manager 端通过 IPC 读取并在「能力路由」界面展示，便于确认"
 ## 开发 / Development
 
 - `cordis.patch.yml`：bundle 补丁层，为 profile 树插入 `capability-router` 条目。
-- `lib/index.js`：插件主服务，监听 `agent/created` / `agent/request` 瀑布（`prepend: true` 最外层），
-  并注册 `settings` 段实现热加载。
-- 与官方 API 对齐的要点：`ctx.skills` 无关；依赖 `dsh-settings` 的 `installSection`、
-  `dsh-llm` 的 `listProviders` / `listModels`、`dsh-agent` / `dsh-session` 的
-  `agent/request` 瀑布与 `session.ownEvents()`。
+- `lib/index.js`：插件主服务，监听 `agent/created` / `agent/request` 瀑布（`prepend: true` 最外层）。
+- 与官方 API 对齐的要点：`ctx.skills` 无关；配置走官方 `static Config` 模式
+  （dsh 0.2.x 已移除 `settings.installSection`，entry config 变更时 cordis 自动
+  reload 服务，热加载语义等价）；依赖 `dsh-llm` 的 `listProviders` / `listModels`、
+  `dsh-agent` / `dsh-session` 的 `agent/request` 瀑布与 `session.ownEvents()`。
 
 ## 许可证 / License
 

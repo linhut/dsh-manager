@@ -5,8 +5,9 @@
  * @dsh-manager/dsh-capability-router — 按消息内容自动切换 LLM 模型。
  *
  * 原理：
- *  - 注册 settings 段 capability-router（热加载），Manager 端把能力→provider/model
- *    映射写进同一 settings.yaml，本插件读取并应用。
+ *  - 声明 static Config（官方 WebServer 同款模式），配置经 cordis entry config
+ *    传入构造函数；entry config 变更时 cordis 自动 reload 服务（构造函数重跑），
+ *    无需手动订阅变更（dsh 0.2.x 已移除 settings.installSection API）。
  *  - 监听 agent/request waterfall（prepend: true，最外层），每次请求前根据当前轮次
  *    用户消息内容判定能力：含图片块 → vision（识图）；代码特征文本 → code（代码）；
  *    无命中 → defaultCapability（默认 semantic，语义模型）。
@@ -42,7 +43,7 @@ function writeRouteLog(line) {
   }
 }
 
-/** Settings namespace：与 Manager 端 settings.yaml 的 capability-router 段对应。 */
+/** Settings namespace：与 Manager 端配置写入的 entry id 对应。 */
 export const SETTINGS_NAMESPACE = "capability-router";
 
 /** 能力标识 → 中文名（仅用于日志）。 */
@@ -54,7 +55,7 @@ export const CAPABILITY_LABELS = {
   embedding: "嵌入",
 };
 
-/** 设置段 schema：与 Manager 写入形状一致（宽松校验，允许未知键）。 */
+/** 配置 schema：与 Manager 写入形状一致（宽松校验，允许未知键）。 */
 export const CapabilityRouterSettingsSchema = z.object({
   enabled: z.boolean(),
   defaultCapability: z.string(),
@@ -167,6 +168,10 @@ async function isResolvable(ctx, provider, model) {
  * 插件主服务：监听 agent/created，为每个 agent 挂最外层 agent/request listener。
  */
 var CapabilityRouter = class extends Service {
+  /** 官方 Config 声明（dsh 0.2.x 模式）：settings UI 按 entry schema 自动生成，
+   * entry config 变更时 cordis reload 服务（构造函数重跑），热加载语义等价。 */
+  static Config = CapabilityRouterSettingsSchema;
+
   constructor(ctx, config) {
     super(ctx, "capabilityRouter");
     const entry = {
@@ -177,18 +182,7 @@ var CapabilityRouter = class extends Service {
     this.source = function () { return entry; };
     this.ctx = ctx;
 
-    ctx.inject(["settings"], function (settingsCtx) {
-      settingsCtx.settings.installSection(ctx, SETTINGS_NAMESPACE, CapabilityRouterSettingsSchema, entry, {
-        setSource: function (current) {
-          // 新闭包：让 this.source 指向当前设置
-          // 由于 installSection 的 setSource 在注入上下文中持有所需绑定，这里用闭包变量更新
-          this.source = current;
-        }.bind(this),
-        onChange: function () { this.routing = readRouting(this.source()); }.bind(this),
-      });
-    }.bind(this));
-
-    // 初始化路由（settings 可能尚未挂载，回退 entry）
+    // 初始化路由（config 由 cordis entry config 解析注入，变更时服务自动 reload）
     this.routing = readRouting(this.source());
     // 已挂载监听的 agent id 集合，避免重复注册（enter 拒绝重复、重复 on 会叠加副作用）
     this.attached = new Set();
