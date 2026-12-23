@@ -121,6 +121,14 @@ contextBridge.exposeInMainWorld('dshManager', {
   fetchLLMModels: (provider, baseUrl, apiKey, credRef) => invokeIpc('llm:fetch-models', provider, baseUrl, apiKey, credRef || ''),
 
   // ====== LLM 能力路由（按能力自动切换模型） ======
+  // Agent2API 网关模型路由同步（预览/写盘）
+  planAgent2APISync: (options) => invokeIpc('a2a-sync:plan', options),
+  applyAgent2APISync: (plan, options) => invokeIpc('a2a-sync:apply', plan, options),
+
+  // Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名）
+  inspectMarvisPluginPatch: (options) => invokeIpc('marvis-patch:status', options),
+  applyMarvisPluginPatch: (options) => invokeIpc('marvis-patch:apply', options),
+  restoreMarvisPluginPatch: (options) => invokeIpc('marvis-patch:restore', options),
   getLLMRouting: () => invokeIpc('llm-routing:get'),
   saveLLMRouting: (routing) => invokeIpc('llm-routing:save', routing),
   listCapabilityModels: () => invokeIpc('llm-routing:models'),

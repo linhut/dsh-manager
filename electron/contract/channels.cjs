@@ -92,6 +92,12 @@ const CHANNELS = {
   "dsh:switch-version-progress": { method: "onSwitchVersionProgress", kind: "event" },
   "dsh:uninstall": { method: "uninstallDSH", kind: "invoke" },
   "dsh:web-url-captured": { method: "onDSHWebUrlCaptured", kind: "event" },
+  "a2a-sync:apply": { method: "applyAgent2APISync", kind: "invoke" },
+  "a2a-sync:plan": { method: "planAgent2APISync", kind: "invoke" },
+  // Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名），随插件更新可复检与回滚
+  "marvis-patch:apply": { method: "applyMarvisPluginPatch", kind: "invoke" },
+  "marvis-patch:restore": { method: "restoreMarvisPluginPatch", kind: "invoke" },
+  "marvis-patch:status": { method: "inspectMarvisPluginPatch", kind: "invoke" },
   "imagegen:generate": { method: "imagegenGenerate", kind: "invoke" },
   "imagegen:image-dir": { method: "imagegenGetDir", kind: "invoke" },
   "imagegen:open-folder": { method: "imagegenOpenFolder", kind: "invoke" },

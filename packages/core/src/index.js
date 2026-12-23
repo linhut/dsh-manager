@@ -54,6 +54,33 @@ export {
   appendQuarantineEvent,
 } from './plugin-quarantine.js';
 export { DSH_STATE, createDSHStateMachine } from './dsh-state-machine.js';
+export {
+  DEFAULT_GATEWAY_BASE_URL,
+  DEFAULT_PROVIDER_NAME,
+  DEFAULT_API_KEY_ENV,
+  DEFAULT_WORKBUDDY_VENDOR,
+  SYNC_TARGETS,
+  readCredentialKey,
+  listPatchTargets,
+  parseDshPatch,
+  readWorkBuddyModels,
+  fetchGatewayModelCatalog,
+  normalizeGatewayModel,
+  filterSyncableModels,
+  buildDshModelEntry,
+  buildWorkBuddyEntry,
+  renderDshModelBlock,
+  insertDshModelBlock,
+  planAgent2APISync,
+  applyAgent2APISync,
+  syncAgent2APIRoutes,
+} from './agent2api-sync.js';
+export {
+  listMarvisPlugins,
+  inspectMarvisPluginPatch,
+  applyMarvisPluginPatch,
+  restoreMarvisPluginPatch,
+} from './marvis-plugin-patch.js';
 
 /**
  * 获取 DSH Manager 版本信息（从 package.json 读取，避免硬编码漂移）

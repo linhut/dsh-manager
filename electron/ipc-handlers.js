@@ -2006,6 +2006,33 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
     return { success: true, ...result };
   });
 
+  // ====== Agent2API 网关模型路由同步（网关 /v1/models 增量同步到 dsh patch 与 WorkBuddy） ======
+  ipcMain.handle('a2a-sync:plan', async (_, options = {}) => {
+    const { planAgent2APISync } = await loadCore();
+    return await planAgent2APISync(options || {});
+  });
+
+  ipcMain.handle('a2a-sync:apply', async (_, plan, options = {}) => {
+    const { applyAgent2APISync } = await loadCore();
+    return await applyAgent2APISync(plan, options || {});
+  });
+
+  // ====== Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名） ======
+  ipcMain.handle('marvis-patch:status', async (_, options = {}) => {
+    const { inspectMarvisPluginPatch } = await loadCore();
+    return await inspectMarvisPluginPatch(options || {});
+  });
+
+  ipcMain.handle('marvis-patch:apply', async (_, options = {}) => {
+    const { applyMarvisPluginPatch } = await loadCore();
+    return await applyMarvisPluginPatch(options || {});
+  });
+
+  ipcMain.handle('marvis-patch:restore', async (_, options = {}) => {
+    const { restoreMarvisPluginPatch } = await loadCore();
+    return await restoreMarvisPluginPatch(options || {});
+  });
+
   // ====== LLM 能力路由（按能力自动切换模型） ======
   ipcMain.handle('llm-routing:get', async () => {
     const { DSHConfig } = await loadCore();

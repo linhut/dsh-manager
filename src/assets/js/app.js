@@ -4330,6 +4330,34 @@ async function renderLLMProvidersTab() {
         <div style="margin-top:6px;color:var(--text-dim);">💡 插件加载成功会记录 <strong>[loaded]</strong>；每个 agent 挂载记录 <strong>[attached]</strong>；每次实际切换模型记录 <strong>[route]</strong>（从哪个模型切到哪个模型）。发一条含代码/图片的消息后再刷新本面板即可看到切换记录。</div>
       </div>
     </div>
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-header">
+        <span class="card-title">🔗 Agent2API 网关同步（模型路由一键对齐）</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="a2aSyncStatus" style="font-size:11px;color:var(--text-dim);">尚未检测</span>
+          <label style="font-size:12px;display:flex;align-items:center;gap:4px;" title="默认跳过 auto/别名/日期档位模型，勾选后一并同步"><input type="checkbox" id="a2aSyncAll" style="margin:0;"> 含别名/档位</label>
+          <button class="btn btn-sm btn-secondary" onclick="a2aSyncPreview()">🔍 检测差异</button>
+          <button class="btn btn-sm btn-primary" onclick="a2aSyncApply()" title="只新增缺少的模型，不删除、不改动已有条目，写前自动备份">⬇️ 同步到本地</button>
+        </div>
+      </div>
+      <div class="card-body" id="a2aSyncBody" style="font-size:13px;">
+        <div style="color:var(--text-dim);padding:8px 0;">点击「检测差异」：从 Agent2API 网关拉取模型目录，与 dsh profile 的 cordis.patch.yml、WorkBuddy models.json 比对，只补缺失条目。</div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-header">
+        <span class="card-title">🩹 Marvis 网关插件补丁（SSE 尾帧 / 原生上下文签名）</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="mvPatchStatus" style="font-size:11px;color:var(--text-dim);">尚未检测</span>
+          <button class="btn btn-sm btn-secondary" onclick="mvPatchInspect()">🔍 检测状态</button>
+          <button class="btn btn-sm btn-primary" onclick="mvPatchApply()" title="写前自动备份，可一键回滚；写盘后需在网关里重载插件才生效">🩹 应用补丁</button>
+          <button class="btn btn-sm btn-secondary" onclick="mvPatchRestore()" title="从最近一次备份还原插件源码">↩️ 回滚</button>
+        </div>
+      </div>
+      <div class="card-body" id="mvPatchBody" style="font-size:13px;">
+        <div style="color:var(--text-dim);padding:8px 0;">修复 DSH 经 Agent2API 调 Marvis 的两类失败：① 尾帧 <code>data: [DONE]data: [DONE]</code> 粘连，OpenAI SDK 严格解析报 malformed SSE 致 DSH 中断；② 原生签名上下文未与 model / 会话 / 响应 / nonce 绑定，QQ hy3 一类模型直接 4100404。插件升级后点「检测状态」即可发现补丁是否被覆盖。</div>
+      </div>
+    </div>
     <div class="card">
       <div class="card-header"><span class="card-title">📖 支持的提供商类型</span></div>
       <div class="card-body" style="font-size:12px;color:var(--text-muted);">
@@ -4357,6 +4385,230 @@ const LLM_CAPABILITIES = [
 ];
 
 let __llmRoutingModels = [];
+
+// ====== Agent2API 网关模型路由同步（网关 /v1/models → dsh patch / WorkBuddy） ======
+var __a2aPlan = null;
+
+function a2aSyncBodyHtml(html, color) {
+  const body = document.getElementById('a2aSyncBody');
+  if (body) body.innerHTML = '<div style="padding:8px 0;color:' + (color || 'var(--text-dim)') + ';line-height:1.7;">' + html + '</div>';
+}
+
+function a2aSyncCollectIds(plan, includeAlias) {
+  const ids = [];
+  const add = function (t) {
+    if (!t) return;
+    (t.missing || []).forEach(function (m) { ids.push(m.id); });
+    if (includeAlias) (t.aliasMissing || []).forEach(function (m) { ids.push(m.id); });
+  };
+  (plan.targets && plan.targets.dsh ? plan.targets.dsh : []).forEach(add);
+  add(plan.targets && plan.targets.workbuddy);
+  return ids;
+}
+
+async function a2aSyncPreview() {
+  const st = document.getElementById('a2aSyncStatus');
+  a2aSyncBodyHtml('正在从 Agent2API 网关拉取模型目录…');
+  try {
+    __a2aPlan = await window.dshManager.planAgent2APISync({});
+    const p = __a2aPlan;
+    if (!p || !p.gateway) throw new Error('返回数据异常');
+    const allChk = document.getElementById('a2aSyncAll');
+    const includeAlias = !!(allChk && allChk.checked);
+    const ids = a2aSyncCollectIds(p, includeAlias);
+    const al = document.getElementById('a2aSyncAll');
+    if (al) al.title = '默认跳过 ' + ((p.aliases && p.aliases.length) || 0) + ' 个别名/档位模型；勾选后一并同步';
+
+    if (st) {
+      st.textContent = '网关 ' + p.gateway.syncable + ' / ' + p.gateway.totalModels + ' 可同步｜本次待写入 ' + ids.length + ' 条';
+      st.style.color = ids.length ? 'var(--warning)' : 'var(--success)';
+    }
+
+    const rows = [];
+    (p.targets.dsh || []).forEach(function (t) {
+      rows.push('<tr><td>dsh ' + escapeHtml(t.profile) + '</td><td style="font-size:11px;color:var(--text-dim);word-break:break-all;">' + escapeHtml(t.file) + '</td><td>' + t.localCount + '</td><td><strong>' + t.missing.length + '</strong></td><td>' + ((t.aliasMissing || []).length) + '</td><td>' + t.stale.length + '</td><td>' + t.drift.length + '</td></tr>');
+    });
+    const wb = p.targets.workbuddy;
+    if (wb) {
+      rows.push('<tr><td>WorkBuddy</td><td style="font-size:11px;color:var(--text-dim);word-break:break-all;">' + escapeHtml(wb.file) + (wb.exists ? '' : '（不存在）') + '</td><td>' + wb.localCount + '</td><td><strong>' + wb.missing.length + '</strong></td><td>' + ((wb.aliasMissing || []).length) + '</td><td>' + wb.stale.length + '</td><td>' + wb.drift.length + '</td></tr>');
+    }
+
+    let html = '<div>网关 ' + escapeHtml(p.gateway.baseURL) + '｜模型 ' + p.gateway.totalModels + ' 个，可同步 ' + p.gateway.syncable + ' 个，跳过 ' + p.filtered.length + ' 个（纯图像模型、未声明容量上限的自定义端点）</div>';
+    html += '<table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:12px;"><thead><tr style="text-align:left;color:var(--text-dim);"><th>目标</th><th>配置文件</th><th>本地</th><th>待新增</th><th>别名跳过</th><th>网关无对应</th><th>参数差异</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+
+    const newDsh = [];
+    (p.targets.dsh || []).forEach(function (t) { (t.missing || []).forEach(function (m) { newDsh.push(m); }); });
+    const newWb = (wb && wb.missing) || [];
+    const uniq = [];
+    const seen = {};
+    newDsh.concat(newWb).forEach(function (m) { if (!seen[m.id]) { seen[m.id] = 1; uniq.push(m); } });
+    if (uniq.length) {
+      html += '<details style="margin-top:4px;"><summary style="cursor:pointer;color:var(--text-dim);">待新增模型清单（' + uniq.length + ' 个，点击展开）</summary><div style="margin-top:6px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:4px;font-size:12px;">';
+      uniq.slice(0, 120).forEach(function (m) {
+        html += '<div style="padding:2px 6px;border-radius:4px;background:rgba(0,0,0,.04);"><strong>' + escapeHtml(m.id) + '</strong><span style="color:var(--text-dim);"> ctx ' + (m.contextWindow || '-') + ' / out ' + (m.maxTokens || '-') + '</span></div>';
+      });
+      html += '</div></details>';
+    } else {
+      html += '<div style="color:var(--success);">本地配置已包含网关全部可同步模型，无需写入。</div>';
+    }
+
+    const staleList = [];
+    (p.targets.dsh || []).forEach(function (t) { (t.stale || []).forEach(function (s) { staleList.push(s.id + '：' + s.reason); }); });
+    if (staleList.length) {
+      html += '<details style="margin-top:6px;"><summary style="cursor:pointer;color:var(--text-dim);">本地存在但网关无对应（' + staleList.length + '，保留不删）</summary><div style="margin-top:4px;font-size:12px;color:var(--text-dim);">' + staleList.map(escapeHtml).join('<br>') + '</div></details>';
+    }
+    if (p.warnings && p.warnings.length) {
+      html += '<div style="margin-top:6px;color:var(--warning);font-size:12px;">' + p.warnings.map(escapeHtml).join('<br>') + '</div>';
+    }
+    a2aSyncBodyHtml(html);
+  } catch (e) {
+    if (st) { st.textContent = '检测失败'; st.style.color = 'var(--danger)'; }
+    a2aSyncBodyHtml('❌ 检测失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
+  }
+}
+
+async function a2aSyncApply() {
+  if (!__a2aPlan) await a2aSyncPreview();
+  const p = __a2aPlan;
+  if (!p || !p.targets) return;
+  const allChk = document.getElementById('a2aSyncAll');
+  const includeAlias = !!(allChk && allChk.checked);
+  const ids = a2aSyncCollectIds(p, includeAlias);
+  if (!ids.length) { showToast('本地配置已是最新，无需写入', 'success'); return; }
+  const targets = [];
+  (p.targets.dsh || []).forEach(function (t) { targets.push('dsh ' + t.profile); });
+  if (p.targets.workbuddy && p.targets.workbuddy.exists) targets.push('WorkBuddy');
+  const msg = '将向 ' + targets.join('、') + ' 写入 ' + ids.length + ' 个模型条目。\n\n规则：只新增缺少的模型，不删除、不改动已有条目；写入前自动备份原文件。\n\n继续？';
+  if (!window.confirm(msg)) return;
+  const st = document.getElementById('a2aSyncStatus');
+  if (st) { st.textContent = '正在写入…'; st.style.color = 'var(--text-dim)'; }
+  try {
+    const opts = includeAlias ? { modelIds: ids } : {};
+    const r = await window.dshManager.applyAgent2APISync(p, opts);
+    const lines = [];
+    (r.dsh || []).forEach(function (x) {
+      if (x.error) lines.push('dsh ' + x.profile + '：❌ ' + x.error);
+      else if (x.skipped) lines.push('dsh ' + x.profile + '：' + x.skipped);
+      else lines.push('dsh ' + x.profile + '：新增 ' + x.added + ' 条（第 ' + x.insertLine + ' 行后插入）');
+    });
+    if (r.workbuddy) {
+      if (r.workbuddy.skipped) lines.push('WorkBuddy：' + r.workbuddy.skipped);
+      else lines.push('WorkBuddy：新增 ' + r.workbuddy.added + ' 条');
+    }
+    const bak = (r.backups && r.backups.length) ? '<div style="margin-top:6px;color:var(--text-dim);font-size:12px;">备份：' + r.backups.map(escapeHtml).join('<br>') + '</div>' : '';
+    a2aSyncBodyHtml('<div style="color:var(--success);">✅ 同步完成，共写入 ' + r.written + ' 条</div><div style="margin-top:6px;">' + lines.map(escapeHtml).join('<br>') + '</div>' + bak + '<div style="margin-top:8px;font-size:12px;color:var(--text-dim);">dsh 走配置热加载；若 DSH 模型下拉未出现新模型，请重启 DSH。WorkBuddy 需重启后生效。</div>');
+    showToast('✅ 已同步 ' + r.written + ' 条模型路由', 'success');
+    __a2aPlan = null;
+  } catch (e) {
+    a2aSyncBodyHtml('❌ 写入失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
+    showToast('❌ 写入失败：' + ((e && e.message) || e), 'error');
+  }
+}
+
+// ===== Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名） =====
+function mvPatchBodyHtml(html, color) {
+  const body = document.getElementById('mvPatchBody');
+  if (!body) return;
+  body.innerHTML = '<div style="' + (color ? 'color:' + color + ';' : '') + 'white-space:pre-wrap;">' + html + '</div>';
+}
+
+function mvPatchStatusChip(st) {
+  const el = document.getElementById('mvPatchStatus');
+  if (!el) return;
+  const map = {
+    patched: ['✅ 补丁已应用', 'var(--success)'],
+    partial: ['⚠️ 补丁不完整', 'var(--warning)'],
+    unpatched: ['⬜ 未应用补丁', 'var(--text-dim)'],
+  };
+  const hit = map[st.status] || ['❓ 状态未知', 'var(--text-dim)'];
+  let text = hit[0];
+  if (st.diverged) text += '（插件已更新，请复检）';
+  el.textContent = text;
+  el.style.color = hit[1];
+}
+
+function mvPatchRender(st) {
+  if (!st || st.ok === false) {
+    mvPatchBodyHtml('❌ ' + escapeHtml((st && (st.message || st.reason)) || '未知错误'), 'var(--danger)');
+    return;
+  }
+  mvPatchStatusChip(st);
+  let html = '<div style="margin-bottom:6px;color:var(--text-dim);">插件目录：<code>' + escapeHtml(st.pluginDir) + '</code></div>';
+  html += '<div style="margin-bottom:6px;color:var(--text-dim);">插件修改时间：' + escapeHtml(st.pluginMtime || '未知') + '　基线记录：' + escapeHtml(st.baselineAt || '无') + '</div>';
+  if (st.diverged) {
+    html += '<div style="margin:6px 0;color:var(--warning);">⚠️ 文件哈希与基线不一致：插件可能被升级/重装，补丁大概率已被覆盖，建议重新点「应用补丁」。</div>';
+  }
+  html += '<table style="width:100%;border-collapse:collapse;font-size:12px;">';
+  html += '<tr style="color:var(--text-dim);text-align:left;"><th style="padding:4px;">补丁</th><th style="padding:4px;">文件</th><th style="padding:4px;">状态</th></tr>';
+  for (const p of st.patches || []) {
+    const badge = p.missingFile
+      ? '<span style="color:var(--danger);">文件缺失</span>'
+      : p.applied
+        ? '<span style="color:var(--success);">已应用</span>'
+        : '<span style="color:var(--warning);">未应用</span>';
+    html += '<tr><td style="padding:4px;border-top:1px solid rgba(0,0,0,.06);">' + escapeHtml(p.title) + '</td><td style="padding:4px;border-top:1px solid rgba(0,0,0,.06);"><code>' + escapeHtml(p.file) + '</code></td><td style="padding:4px;border-top:1px solid rgba(0,0,0,.06);">' + badge + '</td></tr>';
+  }
+  html += '</table>';
+  html += '<div style="margin-top:8px;color:var(--text-dim);">💡 补丁写盘后不会立即生效：需在 Agent2API 网关里把该插件关闭再打开（或重启网关进程），新 Bun 进程加载后才生效。插件更新会整包覆盖源码，更新后请回来复检。</div>';
+  mvPatchBodyHtml(html);
+}
+
+async function mvPatchInspect() {
+  mvPatchBodyHtml('正在读取 Marvis 插件源码…');
+  try {
+    const st = await window.dshManager.inspectMarvisPluginPatch({});
+    mvPatchRender(st);
+  } catch (e) {
+    mvPatchBodyHtml('❌ 检测失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
+    showToast('❌ 检测失败：' + ((e && e.message) || e), 'error');
+  }
+}
+
+async function mvPatchApply() {
+  if (!window.confirm('将对 Marvis 网关插件源码写入补丁：\n· SSE 尾帧补齐（消除 data: [DONE]data: [DONE]）\n· 原生上下文签名（model/会话/响应/nonce 与 uskey 同源）\n\n写前会自动备份到 ~/.dsh/manager/marvis-plugin-patch-backup，可一键回滚。是否继续？')) return;
+  mvPatchBodyHtml('正在应用补丁…');
+  try {
+    const r = await window.dshManager.applyMarvisPluginPatch({});
+    if (!r || r.ok === false) {
+      mvPatchBodyHtml('❌ ' + escapeHtml((r && (r.message || r.reason)) || '应用失败'), 'var(--danger)');
+      showToast('❌ 补丁应用失败', 'error');
+      return;
+    }
+    let html = '<div style="color:var(--success);">✅ 补丁状态：' + escapeHtml(r.status) + '（变更 ' + (r.changed || []).length + ' 个文件）</div>';
+    if ((r.changed || []).length) html += '<div style="margin-top:4px;">写入：' + r.changed.map((f) => '<code>' + escapeHtml(f) + '</code>').join('、') + '</div>';
+    if (r.backupDir) html += '<div style="margin-top:4px;color:var(--text-dim);">备份：<code>' + escapeHtml(r.backupDir) + '</code></div>';
+    for (const it of r.results || []) {
+      if (it.status === 'manual') html += '<div style="margin-top:4px;color:var(--warning);">⚠️ ' + escapeHtml(it.title) + '：' + escapeHtml(it.message || '') + '</div>';
+    }
+    if (r.note) html += '<div style="margin-top:6px;color:var(--warning);">' + escapeHtml(r.note) + '</div>';
+    mvPatchBodyHtml(html);
+    showToast('🩹 补丁已写入，需重载插件生效', 'success');
+    await mvPatchInspect();
+  } catch (e) {
+    mvPatchBodyHtml('❌ 应用失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
+    showToast('❌ 应用失败：' + ((e && e.message) || e), 'error');
+  }
+}
+
+async function mvPatchRestore() {
+  const okRestore = await showConfirm('回滚 Marvis 插件补丁', '将把 Marvis 插件源码还原为最近一次备份（补丁生效期间的修复会被撤销）。确定回滚？', { confirmText: '回滚', confirmVariant: 'danger' });
+  if (!okRestore) return;
+  mvPatchBodyHtml('正在回滚…');
+  try {
+    const r = await window.dshManager.restoreMarvisPluginPatch({});
+    if (!r || r.ok === false) {
+      mvPatchBodyHtml('❌ ' + escapeHtml((r && (r.message || r.reason)) || '回滚失败'), 'var(--danger)');
+      showToast('❌ 回滚失败', 'error');
+      return;
+    }
+    mvPatchBodyHtml('<div style="color:var(--success);">✅ 已回滚 ' + (r.restored || []).length + ' 个文件</div><div style="margin-top:4px;color:var(--text-dim);">来源备份：<code>' + escapeHtml(r.backupDir) + '</code></div><div style="margin-top:4px;color:var(--warning);">需重载插件后生效。</div>');
+    showToast('↩️ 已回滚，需重载插件生效', 'success');
+    await mvPatchInspect();
+  } catch (e) {
+    mvPatchBodyHtml('❌ 回滚失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
+    showToast('❌ 回滚失败：' + ((e && e.message) || e), 'error');
+  }
+}
 
 async function loadLLMRoutingUI() {
   const body = document.getElementById('llmRoutingBody');
