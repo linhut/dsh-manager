@@ -74,6 +74,9 @@ export {
   planAgent2APISync,
   applyAgent2APISync,
   syncAgent2APIRoutes,
+  fetchGatewayRoutedModels,
+  fetchGatewayRouting,
+  gatewayAdminBase,
 } from './agent2api-sync.js';
 export {
   listMarvisPlugins,

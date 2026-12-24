@@ -76,7 +76,9 @@ export function readCredentialKey(dshHome, keyName = DEFAULT_API_KEY_ENV) {
   if (!existsSync(credPath)) return { value: '', source: 'missing-credentials' };
   try {
     const raw = readFileSync(credPath, 'utf-8');
-    const re = new RegExp('^' + keyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*:\\s*(.+)$', 'm');
+    // 兼容两种落盘形态：顶层 `KEY: value` 与 dsh 现用形态 `refs:` 下的缩进项 `  KEY: value`
+    const esc = keyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('^[ \\t]*' + esc + '[ \\t]*:[ \\t]*(.+)$', 'm');
     const m = raw.match(re);
     if (m && unquote(m[1])) return { value: unquote(m[1]), source: 'credentials' };
   } catch (e) { console.warn('[dsh-manager] ignored error:', e?.message || e); }
@@ -273,6 +275,167 @@ export async function fetchGatewayModelCatalog(baseURL, apiKey, opts = {}) {
   }
 }
 
+/** 由 /v1 基址推导网关管理接口根地址（http://127.0.0.1:3065/v1 → http://127.0.0.1:3065） */
+export function gatewayAdminBase(baseURL) {
+  const base = trimSlash(baseURL || DEFAULT_GATEWAY_BASE_URL).replace(/\/chat\/completions$/i, '');
+  return base.replace(/\/v1$/i, '');
+}
+
+/**
+ * 拉取网关「已配置模型路由」的模型清单。
+ *
+ * 网关 GET /api/routing/workspace → data.configuredModels：
+ * 只包含在网关里建过路由（绑定了 provider、设置过账号顺序）的对外模型。
+ * 未出现在该清单中的模型只是网关账号池里的上游目录项，不应同步进 DSH/WorkBuddy。
+ *
+ * @param {string} baseURL
+ * @param {string} apiKey
+ * @param {{timeoutMs?: number}} [opts]
+ * @returns {Promise<{models: string[], source: string}>}
+ */
+export async function fetchGatewayRoutedModels(baseURL, apiKey, opts = {}) {
+  const routing = await fetchGatewayRouting(baseURL, apiKey, opts);
+  return { models: routing.models, source: routing.source, routing };
+}
+
+/**
+ * 拉取网关路由工作区快照（只读）：已设路由的模型、路由策略、provider 账号顺序、账号可用性、运行指标。
+ *
+ * 数据源 GET /api/routing/workspace —— 网关把本地 SQLite 中的路由配置投影成该结构，
+ * 是「本机 Agent2API 路由」的唯一权威出口；本函数不做任何写入。
+ *
+ * @param {string} baseURL - 网关 /v1 基址
+ * @param {string} apiKey
+ * @param {{timeoutMs?: number}} [opts]
+ * @returns {Promise<object>} 路由快照
+ */
+export async function fetchGatewayRouting(baseURL, apiKey, opts = {}) {
+  const startedAt = Date.now();
+  const url = gatewayAdminBase(baseURL) + '/api/routing/workspace';
+  const timeoutMs = opts.timeoutMs || 15000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: apiKey ? { Authorization: 'Bearer ' + apiKey } : {},
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error('网关路由接口返回 HTTP ' + res.status + '（' + url + '）');
+    const body = await res.json();
+    const data = (body && body.data) || body || {};
+    const configured = Array.isArray(data.configuredModels) ? data.configuredModels : null;
+    if (!configured) throw new Error('网关路由接口未返回 configuredModels（' + url + '）');
+    const models = configured.map((x) => String(x || '').trim()).filter(Boolean);
+
+    // 路由策略（settings 与 globalSettings 同构，优先取 settings）
+    const raw = (data.settings && typeof data.settings === 'object' && Object.keys(data.settings).length)
+      ? data.settings
+      : (data.globalSettings && typeof data.globalSettings === 'object' ? data.globalSettings : {});
+    const settings = {
+      strategy: String(raw.routingStrategy || 'order'),
+      priority: String(raw.routingPriority || 'sticky'),
+      sticky: String(raw.routingSticky || 'auto'),
+      breakerEnabled: raw.routingBreakerEnabled === true,
+      breakerThreshold: Number(raw.routingBreakerThreshold) || 0,
+      breakerSuccessThreshold: Number(raw.routingBreakerSuccessThreshold) || 0,
+      breakerTimeoutSeconds: Number(raw.routingBreakerTimeoutSeconds) || 0,
+      failoverBackoff: raw.routingFailoverBackoff !== false,
+      sink: raw.routingSink !== false,
+      providerPrefixedModels: raw.providerPrefixedModels === true,
+    };
+
+    // 账号顺序：profile.accountOrder（显式路由顺序），sorting.accountOrder 为兜底
+    const order = (data.profile && data.profile.accountOrder && typeof data.profile.accountOrder === 'object')
+      ? data.profile.accountOrder
+      : ((data.sorting && data.sorting.accountOrder) || {});
+    const accountById = new Map();
+    for (const a of Array.isArray(data.accounts) ? data.accounts : []) {
+      const id = String(a.id || a.accountId || '');
+      if (!id) continue;
+      accountById.set(id, {
+        id,
+        name: String(a.displayName || a.name || a.label || ''),
+        enabled: a.enabled !== false,
+        available: a.available !== false,
+        provider: String(a.provider || a.providerId || ''),
+      });
+    }
+    const providerMeta = new Map();
+    for (const pv of Array.isArray(data.providers) ? data.providers : []) {
+      const id = String(pv.id || '');
+      if (!id) continue;
+      providerMeta.set(id, { label: String(pv.label || id), available: pv.available !== false });
+    }
+    const providers = Object.keys(order)
+      .map((id) => ({ id, list: Array.isArray(order[id]) ? order[id] : [] }))
+      .filter((x) => x.list.length)
+      .map((x) => {
+        const meta = providerMeta.get(x.id) || {};
+        const accounts = x.list.map((aid) => {
+          const a = accountById.get(String(aid)) || {};
+          return { id: String(aid), name: a.name || '', enabled: a.enabled !== false, available: a.available !== false };
+        });
+        return {
+          id: x.id,
+          label: meta.label || x.id,
+          available: meta.available !== false,
+          accountCount: accounts.length,
+          enabledCount: accounts.filter((a) => a.enabled).length,
+          availableCount: accounts.filter((a) => a.enabled && a.available).length,
+          accounts,
+        };
+      })
+      .sort((a, b) => (b.accountCount - a.accountCount) || a.id.localeCompare(b.id));
+
+    const allAccounts = Array.isArray(data.accounts) ? data.accounts : [];
+    const routedIds = new Set();
+    for (const pv of providers) for (const a of pv.accounts) routedIds.add(a.id);
+    const metrics = data.metrics && typeof data.metrics === 'object' ? data.metrics : {};
+    const lastUsed = (data.modelLastUsed && typeof data.modelLastUsed === 'object') ? data.modelLastUsed : {};
+    const queue = data.queue && typeof data.queue === 'object' ? data.queue : {};
+    const nextAccount = Array.isArray(queue.ordered) && queue.ordered.length
+      ? { id: String(queue.ordered[0].id || ''), name: String(queue.ordered[0].name || ''), provider: String(queue.ordered[0].provider || ''), providerLabel: String(queue.ordered[0].providerLabel || queue.ordered[0].provider || '') }
+      : null;
+
+    return {
+      models,
+      routeDetails: models.map((id) => ({ id, lastUsedAt: Number(lastUsed[id]) || 0 })),
+      source: 'routing-workspace',
+      url,
+      fetchedAt: new Date().toISOString(),
+      elapsedMs: Date.now() - startedAt,
+      gateway: {
+        baseURL: trimSlash(baseURL || DEFAULT_GATEWAY_BASE_URL),
+        host: (data.gateway && data.gateway.host) || '',
+        port: Number(data.gateway && data.gateway.port) || null,
+      },
+      settings,
+      providers,
+      accounts: {
+        total: allAccounts.length,
+        enabled: allAccounts.filter((a) => a.enabled !== false).length,
+        available: allAccounts.filter((a) => a.enabled !== false && a.available !== false).length,
+        routed: routedIds.size,
+      },
+      metrics: {
+        todayRequests: Number(metrics.todayRequests) || 0,
+        todaySuccessRate: Number.isFinite(Number(metrics.todaySuccessRate)) ? Number(metrics.todaySuccessRate) : null,
+        averageDurationMs: Number(metrics.averageDurationMs) || 0,
+        running: Number(metrics.running) || 0,
+      },
+      nextAccount,
+      lastUsed,
+      revision: String(data.revision || ''),
+      updatedAt: Number(data.updatedAt) || 0,
+    };
+  } catch (e) {
+    if (e?.name === 'AbortError') throw new Error('读取网关模型路由超时（' + timeoutMs + 'ms）：' + url);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * 网关模型 → 归一化条目（只取 dsh/WorkBuddy 都能用的字段）
  * @param {object} m
@@ -419,14 +582,22 @@ function backupFile(file) {
   return bak;
 }
 
-function diffModels(localList, gatewayList, allGatewayIds) {
+/**
+ * 对比本地与网关模型差异。
+ * @param {object[]} localList - 本地已配置条目
+ * @param {object[]} syncList - 本次允许同步的网关条目（默认仅「已设账号顺序路由」的模型）
+ * @param {object[]} knownList - 网关侧可同步全集（用于判定本地条目是否已被网关收录，避免误报下架）
+ * @param {Set<string>} catalogIds - 网关目录原始 id 全集（用于区分「无容量声明」与「不存在」）
+ */
+function diffModels(localList, syncList, knownList, catalogIds) {
   const localIds = new Map(localList.map((x) => [x.id, x]));
-  const gatewayIds = new Set(gatewayList.map((x) => x.id));
-  const completeIds = allGatewayIds instanceof Set ? allGatewayIds : gatewayIds;
-  const missingAll = gatewayList.filter((x) => !localIds.has(x.id));
+  const sync = syncList || [];
+  const knownIds = new Set(((knownList && knownList.length ? knownList : sync)).map((x) => x.id));
+  const completeIds = catalogIds instanceof Set ? catalogIds : knownIds;
+  const missingAll = sync.filter((x) => !localIds.has(x.id));
   const missing = missingAll.filter((x) => !x.aliasLike);
   const aliasMissing = missingAll.filter((x) => x.aliasLike).map((x) => ({ id: x.id, reason: '网关内部别名/档位模型' }));
-  const stale = localList.filter((x) => !gatewayIds.has(x.id)).map((x) => ({
+  const stale = localList.filter((x) => !knownIds.has(x.id)).map((x) => ({
     id: x.id,
     name: x.name || '',
     reason: completeIds.has(x.id)
@@ -434,7 +605,7 @@ function diffModels(localList, gatewayList, allGatewayIds) {
       : '网关目录中不存在（虚拟路由模型或已下架）',
   }));
   const drift = [];
-  for (const g of gatewayList) {
+  for (const g of sync) {
     const l = localIds.get(g.id);
     if (!l) continue;
     const lc = Number(l.contextWindow || l.maxInputTokens) || null;
@@ -514,8 +685,62 @@ export async function planAgent2APISync(options = {}) {
   const { accepted, rejected } = filterSyncableModels(catalog);
   const allGatewayIds = new Set((catalog || []).map((m) => String(m.id || '')));
 
+  // 3.1) 收窄同步范围：默认只同步「网关里已配置模型路由」的模型（已绑定 provider 且设过账号顺序），
+  //      其余仅是上游账号池目录项，不写入本地。传 routedOnly:false / allModels:true 可放开。
+  const routedOnly = options.routedOnly !== false && options.allModels !== true;
+  let routedModels = null;
+  let routedSource = routedOnly ? '' : 'disabled';
+  let routing = null;
+  if (routedOnly) {
+    try {
+      routing = await fetchGatewayRouting(baseURL, apiKey, { timeoutMs: options.timeoutMs });
+      routedModels = routing.models;
+      routedSource = routing.source;
+    } catch (e) {
+      warnings.push(`未能读取网关已设路由的模型清单，本次回退为同步全部可同步模型：${(e && e.message) || e}`);
+      routedSource = 'fallback-all';
+      try {
+        const r = await fetchGatewayRoutedModels(baseURL, apiKey, { timeoutMs: options.timeoutMs });
+        routedModels = r.models;
+        routedSource = r.source;
+        routing = r.routing || null;
+      } catch (e2) {
+        routedModels = null;
+        routedSource = 'fallback-all';
+      }
+    }
+  }
+  const routedSet = routedModels ? new Set(routedModels) : null;
+  const acceptedAll = accepted;
+  const acceptedForSync = routedSet ? accepted.filter((m) => routedSet.has(m.id)) : accepted;
+  const unrouted = routedSet
+    ? acceptedAll
+        .filter((m) => !routedSet.has(m.id))
+        .map((m) => ({ id: m.id, name: m.name, reason: '网关未配置模型路由（未绑定 provider / 未设账号顺序）' }))
+    : [];
+  const routedMissingInCatalog = routedSet ? routedModels.filter((id) => !allGatewayIds.has(id)) : [];
+
   const plan = {
-    gateway: { baseURL, providerName, apiKeyEnv, totalModels: catalog.length, syncable: accepted.length, fetchedAt: new Date().toISOString() },
+    gateway: {
+      baseURL,
+      providerName,
+      apiKeyEnv,
+      totalModels: catalog.length,
+      routed: routedModels ? routedModels.length : null,
+      routedSource,
+      syncable: acceptedForSync.length,
+      catalogSyncable: acceptedAll.length,
+      fetchedAt: new Date().toISOString(),
+      strategy: routing ? routing.settings.strategy : '',
+      routedProviders: routing ? routing.providers.length : 0,
+      routedAccounts: routing ? routing.accounts.routed : 0,
+      routingElapsedMs: routing ? routing.elapsedMs : null,
+    },
+    routing,
+    routedOnly,
+    routedModels: routedModels || [],
+    routedMissingInCatalog,
+    unrouted,
     filtered: rejected,
     warnings,
     targets: {},
@@ -525,7 +750,7 @@ export async function planAgent2APISync(options = {}) {
   if (includeDsh) {
     plan.targets.dsh = dshTargets.map((t) => {
       const local = t.parsed.provider.models.map((m) => ({ id: m.id, name: m.name, contextWindow: m.contextWindow, maxTokens: m.maxTokens, input: m.input }));
-      const d = diffModels(local, accepted, allGatewayIds);
+      const d = diffModels(local, acceptedForSync, acceptedAll, allGatewayIds);
       return { profile: t.profile, file: t.file, provider: t.parsed.provider.name, localCount: local.length, ...d };
     });
   }
@@ -536,13 +761,13 @@ export async function planAgent2APISync(options = {}) {
     if (wb.error) warnings.push(wb.error);
     if (!wb.exists) warnings.push('未找到 WorkBuddy models.json：' + wb.file);
     const local = wb.models.map((m) => ({ id: m.id, name: m.name, maxInputTokens: m.maxInputTokens, maxOutputTokens: m.maxOutputTokens }));
-    const d = diffModels(local, accepted, allGatewayIds);
+    const d = diffModels(local, acceptedForSync, acceptedAll, allGatewayIds);
     plan.targets.workbuddy = { file: wb.file, exists: wb.exists, localCount: wb.models.length, ...d };
   }
 
-  plan.models = accepted;
-  plan.candidates = accepted.filter((m) => !m.aliasLike);
-  plan.aliases = accepted.filter((m) => m.aliasLike).map((m) => ({ id: m.id, name: m.name }));
+  plan.models = acceptedForSync;
+  plan.candidates = acceptedForSync.filter((m) => !m.aliasLike);
+  plan.aliases = acceptedForSync.filter((m) => m.aliasLike).map((m) => ({ id: m.id, name: m.name }));
   return plan;
 }
 

@@ -22,6 +22,8 @@
  *   --target=dsh,workbuddy  只处理指定目标（默认两个都处理）
  *   --base-url=<url>     覆盖网关地址（默认取 patch 中 provider.baseURL）
  *   --api-key=<key>      覆盖网关密钥（默认读环境变量/凭据文件）
+ *   --any-model          放开路由过滤，同步网关目录内全部可同步模型
+ *                        （默认只同步网关里已配置模型路由 / 已设账号顺序的模型）
  */
 
 import { planAgent2APISync, applyAgent2APISync } from '../packages/core/src/agent2api-sync.js';
@@ -32,6 +34,7 @@ function parseArgs(argv) {
     if (arg === '--apply') out.apply = true;
     else if (arg === '--json') out.json = true;
     else if (arg === '--all') out.all = true;
+    else if (arg === '--any-model') out.anyModel = true;
     else if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg.startsWith('--profile=')) out.profile = arg.slice(10).trim();
     else if (arg.startsWith('--include=')) out.include = arg.slice(10).split(',').map((s) => s.trim()).filter(Boolean);
@@ -51,7 +54,10 @@ function printHuman(plan, result) {
   console.log('─'.repeat(56));
   console.log(`网关        ${g.baseURL}`);
   console.log(`provider    ${g.providerName}（apiKeyEnv: ${g.apiKeyEnv}）`);
-  console.log(`模型目录    ${g.totalModels} 个，可同步 ${g.syncable} 个`);
+  console.log(`模型目录    ${g.totalModels} 个可同步 ${g.syncable} 个${g.routed != null ? `｜已设路由 ${g.routed} 个` : '｜未收窄（--any-model）'}`);
+  if (plan.unrouted && plan.unrouted.length) {
+    console.log(`未设路由    ${plan.unrouted.length} 个不参与同步（网关未绑定 provider / 未设账号顺序；需要时加 --any-model）`);
+  }
   if (plan.filtered.length) {
     console.log(`已跳过      ${plan.filtered.length} 个（非对话/无容量声明）`);
     for (const f of plan.filtered.slice(0, 8)) console.log(`            - ${f.id}：${f.reason}`);
@@ -102,7 +108,7 @@ function printHuman(plan, result) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log('用法：node scripts/sync-agent2api-routes.mjs [--apply] [--json] [--all] [--include=id1,id2] [--profile=web] [--target=dsh,workbuddy] [--base-url=URL] [--api-key=KEY]');
+    console.log('用法：node scripts/sync-agent2api-routes.mjs [--apply] [--json] [--all] [--include=id1,id2] [--any-model] [--profile=web] [--target=dsh,workbuddy] [--base-url=URL] [--api-key=KEY]');
     return;
   }
   const targets = args.target;
@@ -111,6 +117,7 @@ async function main() {
     apiKey: args.apiKey,
     profile: args.profile,
     workbuddyFile: args.workbuddyFile,
+    routedOnly: !args.anyModel,
     includeDsh: !targets || targets.includes('dsh'),
     includeWorkBuddy: !targets || targets.includes('workbuddy'),
   };

@@ -1758,3 +1758,30 @@ kbd {
 .mcc-check input {
   width: auto;
 }
+/* ===== Agent2API 网关 · 本机路由卡片 ===== */
+.a2a-chip { display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;line-height:1.6;border:1px solid transparent;white-space:nowrap; }
+.a2a-chip-muted { color:var(--text-dim);background:rgba(127,127,127,.12);border-color:rgba(127,127,127,.25); }
+.a2a-chip-pending { color:var(--warning);background:rgba(255,170,0,.12);border-color:rgba(255,170,0,.35); }
+.a2a-chip-ok { color:var(--success);background:rgba(24,160,88,.12);border-color:rgba(24,160,88,.32); }
+.a2a-chip-bad { color:var(--danger);background:rgba(220,53,69,.12);border-color:rgba(220,53,69,.32); }
+.a2a-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin:2px 0 8px; }
+.a2a-kv { display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.07);border:1px solid rgba(127,127,127,.12);min-width:0; }
+.a2a-kv>span { font-size:11px;color:var(--text-dim);letter-spacing:.02em; }
+.a2a-kv>strong { font-size:13px;font-weight:600;word-break:break-all; }
+.a2a-hint { font-size:11.5px;color:var(--text-dim);line-height:1.7;padding:4px 2px 8px;border-bottom:1px dashed rgba(127,127,127,.22);margin-bottom:8px; }
+.a2a-sub-title { font-size:12.5px;font-weight:600;margin:6px 0; }
+.a2a-table { width:100%;border-collapse:collapse;font-size:12px;margin-bottom:6px; }
+.a2a-table th { text-align:left;font-weight:500;color:var(--text-dim);padding:5px 8px;border-bottom:1px solid rgba(127,127,127,.22);white-space:nowrap; }
+.a2a-table td { padding:5px 8px;border-bottom:1px solid rgba(127,127,127,.1);vertical-align:top; }
+.a2a-table tr:hover td { background:rgba(127,127,127,.05); }
+.a2a-table code { font-size:11.5px;word-break:break-all; }
+.a2a-dim { color:var(--text-dim);font-size:11.5px; }
+.a2a-ok { color:var(--success); }
+.a2a-warn { color:var(--warning); }
+.a2a-accent { color:var(--accent,#4a8cf7); }
+.a2a-acc { display:inline-block;margin:1px 4px 1px 0;padding:1px 6px;border-radius:4px;background:rgba(127,127,127,.12);font-size:11px;word-break:break-all; }
+.a2a-acc-off { opacity:.5;text-decoration:line-through; }
+.a2a-details { margin-top:6px; }
+.a2a-details>summary { cursor:pointer;color:var(--text-dim);font-size:12px;padding:4px 0; }
+.a2a-empty { padding:10px 2px;color:var(--text-dim);line-height:1.7; }
+.a2a-ord { display:inline-block;min-width:14px;margin-right:3px;padding:0 3px;border-radius:3px;background:rgba(74,140,247,.18);font-style:normal;font-size:10px;text-align:center; }

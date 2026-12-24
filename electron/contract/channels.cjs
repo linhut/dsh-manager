@@ -94,6 +94,8 @@ const CHANNELS = {
   "dsh:web-url-captured": { method: "onDSHWebUrlCaptured", kind: "event" },
   "a2a-sync:apply": { method: "applyAgent2APISync", kind: "invoke" },
   "a2a-sync:plan": { method: "planAgent2APISync", kind: "invoke" },
+  // 只读：本机 Agent2API 路由快照（已设路由模型 / 策略 / provider 账号顺序 / 运行指标）
+  "a2a-routing:fetch": { method: "fetchAgent2APIRouting", kind: "invoke" },
   // Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名），随插件更新可复检与回滚
   "marvis-patch:apply": { method: "applyMarvisPluginPatch", kind: "invoke" },
   "marvis-patch:restore": { method: "restoreMarvisPluginPatch", kind: "invoke" },

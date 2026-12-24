@@ -124,6 +124,8 @@ contextBridge.exposeInMainWorld('dshManager', {
   // Agent2API 网关模型路由同步（预览/写盘）
   planAgent2APISync: (options) => invokeIpc('a2a-sync:plan', options),
   applyAgent2APISync: (plan, options) => invokeIpc('a2a-sync:apply', plan, options),
+  // 只读拉取本机网关路由快照（模型配置页打开时自动展示，不写任何文件）
+  fetchAgent2APIRouting: (options) => invokeIpc('a2a-routing:fetch', options),
 
   // Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名）
   inspectMarvisPluginPatch: (options) => invokeIpc('marvis-patch:status', options),

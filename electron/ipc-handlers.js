@@ -2017,6 +2017,36 @@ export function registerIpcHandlers(ipcMain, getMainWindow) {
     return await applyAgent2APISync(plan, options || {});
   });
 
+  // 只读拉取本机 Agent2API 路由快照：模型配置页打开即展示，不写任何文件。
+  // 基址与密钥按 options → dsh patch provider → 凭据文件 的顺序解析，缺省回落到内置默认值。
+  ipcMain.handle('a2a-routing:fetch', async (_, options = {}) => {
+    const opts = options || {};
+    const core = await loadCore();
+    let baseURL = String(opts.baseURL || '').trim();
+    let apiKey = String(opts.apiKey || '');
+    let apiKeyEnv = '';
+    if (!baseURL || !apiKey) {
+      try {
+        for (const t of core.listPatchTargets(opts.dshHome)) {
+          if (opts.profile && t.profile !== opts.profile) continue;
+          let parsed = null;
+          try { parsed = core.parseDshPatch(readFileSync(t.file, 'utf-8'), opts.providerName || ''); } catch (e) { continue; }
+          if (!parsed || !parsed.provider) continue;
+          if (!baseURL && parsed.provider.baseURL) baseURL = String(parsed.provider.baseURL);
+          if (parsed.provider.apiKeyEnv) apiKeyEnv = String(parsed.provider.apiKeyEnv);
+          break;
+        }
+      } catch (e) {
+        writeLog('warn', '[a2a-routing] 读取 dsh patch 中的网关基址失败: ' + (e && e.message));
+      }
+      if (!apiKey && apiKeyEnv) {
+        try { apiKey = (core.readCredentialKey(opts.dshHome, apiKeyEnv) || {}).value || ''; } catch (e) { apiKey = ''; }
+      }
+    }
+    const routing = await core.fetchGatewayRouting(baseURL || undefined, apiKey, { timeoutMs: Number(opts.timeoutMs) || 8000 });
+    return routing;
+  });
+
   // ====== Marvis 网关插件补丁（SSE 尾帧补齐 / 原生上下文签名） ======
   ipcMain.handle('marvis-patch:status', async (_, options = {}) => {
     const { inspectMarvisPluginPatch } = await loadCore();

@@ -52,6 +52,8 @@ async function renderModelConfigPage() {
       </div>`;
     // 初始化 LLM 能力路由 UI（与设置页原「LLM 提供商」tab 同源）
     if (typeof loadLLMRoutingUI === 'function') loadLLMRoutingUI();
+    // 自动读取本机 Agent2API 路由（偏好项 manager.a2a-sync 控制，可在设置页关闭）
+    if (typeof a2aAutoInit === 'function') a2aAutoInit();
   } catch (e) {
     el.innerHTML = '<div class="card" style="margin:24px;padding:16px;color:var(--danger);">加载失败：' + mccEsc(e && e.message ? e.message : e) + '</div>';
   }

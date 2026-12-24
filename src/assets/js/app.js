@@ -2762,6 +2762,10 @@ async function renderSettingsPage() {
     checkUpdatesOnStartup = (await window.dshManager.getConfig('manager.check-updates')) !== false;
     replyLang = (await window.dshManager.getReplyLanguage()) || 'default';
     runtime = (await window.dshManager.getConfig('manager.runtime')) || {};
+    try {
+      const a2aPref = await window.dshManager.getConfig('manager.a2a-sync');
+      if (a2aPref && typeof a2aPref === 'object') __a2aPrefs = Object.assign({}, __a2aPrefs, a2aPref);
+    } catch (e) { /* 用默认值 */ }
   } catch (err) { console.warn('读取配置失败:', err); }
 
   el.innerHTML = `
@@ -3821,8 +3825,10 @@ function openSettingsTab(tab) {
         window.dshManager.getConfig('manager.auto-start-dsh'),
         window.dshManager.getConfig('manager.check-updates'),
         window.dshManager.getReplyLanguage(),
-        window.dshManager.getConfig('manager.runtime')
-      ]).then(([autoStart, checkUpdates, replyLang, runtime]) => {
+        window.dshManager.getConfig('manager.runtime'),
+        window.dshManager.getConfig('manager.a2a-sync')
+      ]).then(([autoStart, checkUpdates, replyLang, runtime, a2aPref]) => {
+        if (a2aPref && typeof a2aPref === 'object') __a2aPrefs = Object.assign({}, __a2aPrefs, a2aPref);
         tabEl.innerHTML = renderSettingsManagerTab(autoStart !== false, checkUpdates !== false, replyLang || 'default', runtime || {});
       }).catch(() => {
         tabEl.innerHTML = renderSettingsManagerTab(true, true, 'default', {});
@@ -3889,6 +3895,30 @@ function renderSettingsManagerTab(autoStart, checkUpdates, replyLang = 'default'
             <span class="toggle-slider"></span>
           </label>
         </div>
+        <div class="setting-section">🔗 Agent2API 网关路由</div>
+        <div class="setting-item">
+          <div class="setting-icon">📡</div>
+          <div class="setting-info">
+            <strong>打开模型配置页时自动读取本机路由</strong>
+            <p class="setting-desc">从本机网关只读拉取已设路由模型、路由策略与账号顺序，供对照与一键同步；不写任何配置文件</p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="setA2aAutoLoad" ${__a2aPrefs.autoLoad !== false ? 'checked' : ''} onchange="a2aSavePrefsFromSettings()">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="setting-item">
+          <div class="setting-icon">🎯</div>
+          <div class="setting-info">
+            <strong>同步范围包含未设路由的模型</strong>
+            <p class="setting-desc">默认只同步网关已绑定路由的模型；开启后连目录内未设路由的模型一并写入本地，可能引入不可用模型</p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="setA2aIncludeUnrouted" ${__a2aPrefs.includeUnrouted === true ? 'checked' : ''} onchange="a2aSavePrefsFromSettings()">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
         <div class="setting-section">界面</div>
         <div class="setting-item">
           <div class="setting-icon">💬</div>
@@ -4332,16 +4362,21 @@ async function renderLLMProvidersTab() {
     </div>
     <div class="card" style="margin-bottom:16px;">
       <div class="card-header">
-        <span class="card-title">🔗 Agent2API 网关同步（模型路由一键对齐）</span>
+        <span class="card-title">🔗 Agent2API 网关 · 本机模型路由</span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span id="a2aSyncStatus" style="font-size:11px;color:var(--text-dim);">尚未检测</span>
-          <label style="font-size:12px;display:flex;align-items:center;gap:4px;" title="默认跳过 auto/别名/日期档位模型，勾选后一并同步"><input type="checkbox" id="a2aSyncAll" style="margin:0;"> 含别名/档位</label>
+          <span id="a2aRoutingChip" class="a2a-chip a2a-chip-muted">待读取</span>
+          <label style="font-size:12px;display:flex;align-items:center;gap:4px;" title="打开模型配置页时自动从本机网关只读拉取路由配置；与「设置 → Manager 设置 → Agent2API 网关路由」是同一开关"><input type="checkbox" id="a2aAutoLoad" style="margin:0;" onchange="a2aSavePrefs()"> 自动读取</label>
+          <label style="font-size:12px;display:flex;align-items:center;gap:4px;" title="默认只同步网关里已配置模型路由（已绑定 provider / 已设账号顺序）的模型；勾选后连未设路由的目录模型一起同步"><input type="checkbox" id="a2aSyncAll" style="margin:0;" onchange="a2aSavePrefs()"> 含未设路由</label>
+          <button class="btn btn-sm btn-secondary" onclick="a2aRoutingRefresh(true)" title="重新从本机 Agent2API 网关读取路由配置">🔄 刷新路由</button>
           <button class="btn btn-sm btn-secondary" onclick="a2aSyncPreview()">🔍 检测差异</button>
           <button class="btn btn-sm btn-primary" onclick="a2aSyncApply()" title="只新增缺少的模型，不删除、不改动已有条目，写前自动备份">⬇️ 同步到本地</button>
         </div>
       </div>
-      <div class="card-body" id="a2aSyncBody" style="font-size:13px;">
-        <div style="color:var(--text-dim);padding:8px 0;">点击「检测差异」：从 Agent2API 网关拉取模型目录，与 dsh profile 的 cordis.patch.yml、WorkBuddy models.json 比对，只补缺失条目。</div>
+      <div class="card-body" style="font-size:13px;">
+        <div id="a2aSyncStatus" class="a2a-dim" style="margin:2px 0 8px;"></div>
+        <div id="a2aRoutingOverview"><div class="a2a-empty">正在读取本机 Agent2API 路由…</div></div>
+        <div id="a2aRoutingModels"></div>
+        <div id="a2aSyncBody"><div class="a2a-empty">需要对照本地配置时点「检测差异」：从网关拉取模型目录，与 dsh 的 cordis.patch.yml、WorkBuddy 的 models.json 逐条比对，只补缺失条目，写前自动备份。</div></div>
       </div>
     </div>
     <div class="card" style="margin-bottom:16px;">
@@ -4389,6 +4424,206 @@ let __llmRoutingModels = [];
 // ====== Agent2API 网关模型路由同步（网关 /v1/models → dsh patch / WorkBuddy） ======
 var __a2aPlan = null;
 
+// ====== Agent2API 网关 · 本机路由（自动读取，与设置页同一偏好项） ======
+var A2A_PREF_KEY = 'manager.a2a-sync';
+var __a2aRouting = null;
+var __a2aRoutingAt = 0;
+var __a2aRoutingLoading = false;
+var __a2aPrefs = { autoLoad: true, includeUnrouted: false };
+
+function a2aAgo(ts) {
+  const t = Number(ts) || 0;
+  if (!t) return '—';
+  const d = Date.now() - t;
+  if (d < 0) return '—';
+  const mi = Math.floor(d / 60000);
+  if (mi < 1) return '刚刚';
+  if (mi < 60) return mi + ' 分钟前';
+  const h = Math.floor(mi / 60);
+  if (h < 24) return h + ' 小时前';
+  const dy = Math.floor(h / 24);
+  return dy < 30 ? dy + ' 天前' : new Date(t).toLocaleDateString();
+}
+
+function a2aSetChip(text, tone) {
+  const c = document.getElementById('a2aRoutingChip');
+  if (!c) return;
+  c.textContent = text;
+  c.className = 'a2a-chip a2a-chip-' + (tone || 'muted');
+}
+
+// 读取偏好（设置页与本卡片共用 manager.a2a-sync）
+async function a2aLoadPrefs() {
+  try {
+    const p = await window.dshManager.getConfig(A2A_PREF_KEY);
+    if (p && typeof p === 'object') __a2aPrefs = Object.assign({}, __a2aPrefs, p);
+  } catch (e) { /* 使用默认值 */ }
+  const auto = document.getElementById('a2aAutoLoad');
+  if (auto) auto.checked = __a2aPrefs.autoLoad !== false;
+  const unr = document.getElementById('a2aSyncAll');
+  if (unr) unr.checked = __a2aPrefs.includeUnrouted === true;
+  return __a2aPrefs;
+}
+
+// 卡片上的开关变化 → 写盘，并回填设置页同名字段
+async function a2aSavePrefs(silent) {
+  const auto = document.getElementById('a2aAutoLoad');
+  const unr = document.getElementById('a2aSyncAll');
+  __a2aPrefs = {
+    autoLoad: auto ? !!auto.checked : __a2aPrefs.autoLoad !== false,
+    includeUnrouted: unr ? !!unr.checked : __a2aPrefs.includeUnrouted === true
+  };
+  try {
+    await window.dshManager.setConfig(A2A_PREF_KEY, __a2aPrefs);
+    const s1 = document.getElementById('setA2aAutoLoad');
+    if (s1) s1.checked = __a2aPrefs.autoLoad;
+    const s2 = document.getElementById('setA2aIncludeUnrouted');
+    if (s2) s2.checked = __a2aPrefs.includeUnrouted;
+    if (silent !== true) showToast('网关路由设置已保存', 'success');
+  } catch (e) {
+    if (silent !== true) showToast('保存设置失败：' + ((e && e.message) || e), 'error');
+  }
+  return __a2aPrefs;
+}
+
+// 设置页开关 → 写盘，并回填模型配置页卡片
+async function a2aSavePrefsFromSettings() {
+  const auto = document.getElementById('setA2aAutoLoad');
+  const unr = document.getElementById('setA2aIncludeUnrouted');
+  __a2aPrefs = {
+    autoLoad: auto ? !!auto.checked : __a2aPrefs.autoLoad !== false,
+    includeUnrouted: unr ? !!unr.checked : __a2aPrefs.includeUnrouted === true
+  };
+  const c1 = document.getElementById('a2aAutoLoad');
+  if (c1) c1.checked = __a2aPrefs.autoLoad;
+  const c2 = document.getElementById('a2aSyncAll');
+  if (c2) c2.checked = __a2aPrefs.includeUnrouted;
+  await a2aSavePrefs(true);
+  showToast('网关路由设置已保存', 'success');
+}
+
+// 本地配置状态：仅在跑过「检测差异」后可用
+function a2aLocalStateMap() {
+  const map = {};
+  const p = __a2aPlan;
+  if (!p || !p.targets) return map;
+  const set = function (id, k, v) { if (!map[id]) map[id] = {}; map[id][k] = v; };
+  (p.targets.dsh || []).forEach(function (t) {
+    (t.missing || []).forEach(function (m) { set(m.id, 'dsh', false); });
+  });
+  const wb = p.targets.workbuddy;
+  if (wb) (wb.missing || []).forEach(function (m) { set(m.id, 'wb', false); });
+  return map;
+}
+
+async function a2aRoutingRefresh(manual) {
+  if (__a2aRoutingLoading) return;
+  __a2aRoutingLoading = true;
+  a2aSetChip('读取中…', 'pending');
+  const ov0 = document.getElementById('a2aRoutingOverview');
+  if (ov0 && !__a2aRouting) ov0.innerHTML = '<div class="a2a-empty">正在读取本机 Agent2API 路由…</div>';
+  try {
+    const r = await window.dshManager.fetchAgent2APIRouting({ timeoutMs: manual ? 10000 : 8000 });
+    if (!r) throw new Error('网关未返回路由数据');
+    __a2aRouting = r;
+    __a2aRoutingAt = Date.now();
+    a2aRenderRouting();
+    a2aSetChip('在线 · ' + ((r.elapsedMs || 0) + 'ms'), 'ok');
+    if (manual) showToast('已刷新本机网关路由', 'success');
+  } catch (e) {
+    __a2aRouting = null;
+    a2aSetChip('未连接', 'bad');
+    const ov = document.getElementById('a2aRoutingOverview');
+    if (ov) ov.innerHTML = '<div class="a2a-empty">❌ 读取本机 Agent2API 路由失败：' + escapeHtml((e && e.message) || e)
+      + '<div style="margin-top:6px;">请确认 Agent2API 网关已启动（默认 127.0.0.1:3065），再点「刷新路由」重试。</div></div>';
+    const md = document.getElementById('a2aRoutingModels');
+    if (md) md.innerHTML = '';
+    if (manual) showToast('读取网关路由失败：' + ((e && e.message) || e), 'error');
+  } finally {
+    __a2aRoutingLoading = false;
+  }
+}
+
+function a2aRenderRouting() {
+  const r = __a2aRouting;
+  const ov = document.getElementById('a2aRoutingOverview');
+  const md = document.getElementById('a2aRoutingModels');
+  if (!r || !ov) return;
+  const st = r.settings || {};
+  const ac = r.accounts || {};
+  const me = r.metrics || {};
+  const stratMap = { order: '顺序优先', priority: '优先级', random: '随机', roundrobin: '轮询', manual: '手动' };
+  const stickyMap = { auto: '粘性自动', on: '粘性开启', off: '粘性关闭', always: '始终粘性', never: '不粘性' };
+  const strat = stratMap[st.strategy] || st.strategy || '—';
+  const sticky = stickyMap[st.sticky] || st.sticky || '—';
+  const breaker = st.breakerEnabled
+    ? ('开启（连续 ' + (st.breakerThreshold || '—') + ' 次失败 · ' + (st.breakerTimeoutSeconds || '—') + 's 冷却）')
+    : '关闭';
+  const okRate = (me.todaySuccessRate == null) ? '—' : (me.todaySuccessRate + '%');
+  const rateCls = (me.todaySuccessRate != null && me.todaySuccessRate < 60) ? 'a2a-warn' : 'a2a-ok';
+  const gw = (r.gateway && r.gateway.host) ? (r.gateway.host + ':' + r.gateway.port) : ((r.gateway && r.gateway.baseURL) || '—');
+  const kv = function (k, v, cls) {
+    return '<div class="a2a-kv"><span>' + escapeHtml(k) + '</span><strong' + (cls ? ' class="' + cls + '"' : '') + '>' + v + '</strong></div>';
+  };
+  const provCount = (r.providers || []).length;
+  let html = '<div class="a2a-grid">'
+    + kv('网关', escapeHtml(gw))
+    + kv('路由策略', escapeHtml(strat) + ' · ' + escapeHtml(sticky))
+    + kv('已设路由模型', '<span class="a2a-accent">' + (r.models || []).length + '</span>')
+    + kv('provider / 账号', escapeHtml(String(provCount)) + ' / ' + escapeHtml(String(ac.routed == null ? '—' : ac.routed)) + ' <span class="a2a-dim">可用 ' + escapeHtml(String(ac.available == null ? '—' : ac.available)) + '</span>')
+    + kv('今日请求', escapeHtml(String(me.todayRequests || 0)) + ' <span class="a2a-dim">进行中 ' + escapeHtml(String(me.running || 0)) + '</span>')
+    + kv('今日成功率', escapeHtml(String(okRate)), rateCls)
+    + kv('平均耗时', me.averageDurationMs ? (escapeHtml((me.averageDurationMs / 1000).toFixed(2)) + ' s') : '—')
+    + kv('下一顺位账号', r.nextAccount ? (escapeHtml((r.nextAccount.providerLabel || r.nextAccount.provider || '') + ' / ' + (r.nextAccount.name || ''))) : '—')
+    + '</div>';
+  html += '<div class="a2a-hint">熔断 ' + escapeHtml(breaker)
+    + ' · 失败回退 ' + (st.failoverBackoff ? '开启' : '关闭')
+    + ' · provider 前缀模型名 ' + (st.providerPrefixedModels ? '开启' : '关闭')
+    + ' · 快照 ' + escapeHtml(a2aAgo(__a2aRoutingAt)) + '</div>';
+  ov.innerHTML = html;
+
+  if (!md) return;
+  const local = a2aLocalStateMap();
+  const hasPlan = !!(__a2aPlan && __a2aPlan.targets);
+  const hasWb = !!(hasPlan && __a2aPlan.targets.workbuddy);
+  const tag = function (v) {
+    if (v === undefined) return '<span class="a2a-dim">未检测</span>';
+    return v ? '<span class="a2a-ok">已配置</span>' : '<span class="a2a-warn">待同步</span>';
+  };
+  const details = r.routeDetails || (r.models || []).map(function (id) { return { id: id, lastUsedAt: 0 }; });
+  const rows = details.map(function (d) {
+    const l = local[d.id] || {};
+    const dshV = hasPlan ? (l.dsh === false ? false : true) : undefined;
+    const wbV = hasWb ? (l.wb === false ? false : true) : undefined;
+    return '<tr><td><code>' + escapeHtml(d.id) + '</code></td><td class="a2a-dim">' + escapeHtml(d.lastUsedAt ? a2aAgo(d.lastUsedAt) : '—') + '</td><td>' + tag(dshV) + '</td><td>' + tag(wbV) + '</td></tr>';
+  }).join('');
+  let out = '<div class="a2a-sub-title">已设路由的模型（' + (details.length) + '）'
+    + (hasPlan ? '' : '<span class="a2a-dim"> · 点「检测差异」可显示本地配置状态</span>') + '</div>';
+  out += '<table class="a2a-table"><thead><tr><th>模型</th><th>上次使用</th><th>dsh</th><th>WorkBuddy</th></tr></thead><tbody>'
+    + (rows || '<tr><td colspan="4" class="a2a-dim">网关未配置模型路由</td></tr>') + '</tbody></table>';
+
+  const provRows = (r.providers || []).map(function (p) {
+    const names = (p.accounts || []).map(function (a, idx) {
+      const off = (a.enabled === false || a.available === false) ? ' a2a-acc-off' : '';
+      const tip = (a.enabled === false ? '已停用 · ' : (a.available === false ? '不可用 · ' : '')) + (a.id || '');
+      return '<span class="a2a-acc' + off + '" title="' + escapeAttr(tip) + '"><i class="a2a-ord">' + (idx + 1) + '</i>' + escapeHtml(a.name || a.id || '') + '</span>';
+    }).join('');
+    return '<tr><td><strong>' + escapeHtml(p.label || p.id) + '</strong><div class="a2a-dim">' + escapeHtml(p.id) + '</div></td><td>' + (p.accountCount || 0) + '</td><td>' + (p.availableCount == null ? (p.accountCount || 0) : p.availableCount) + '</td><td>' + names + '</td></tr>';
+  }).join('');
+  out += '<details class="a2a-details"><summary>路由账号顺序（' + provCount + ' 个 provider · ' + escapeHtml(String(ac.routed == null ? '—' : ac.routed)) + ' 个账号，按网关顺序优先级）</summary>'
+    + '<table class="a2a-table"><thead><tr><th>Provider</th><th>账号数</th><th>可用</th><th>账号</th></tr></thead><tbody>' + provRows + '</tbody></table></details>';
+  md.innerHTML = out;
+}
+
+// 模型配置页渲染完成后调用：按偏好自动读取一次
+async function a2aAutoInit() {
+  await a2aLoadPrefs();
+  if (__a2aPrefs.autoLoad === false) { a2aSetChip('自动读取已关闭', 'muted'); return; }
+  if (__a2aRouting) { a2aRenderRouting(); a2aSetChip('在线 · 快照 ' + a2aAgo(__a2aRoutingAt), 'ok'); return; }
+  a2aRoutingRefresh(false);
+}
+
+
 function a2aSyncBodyHtml(html, color) {
   const body = document.getElementById('a2aSyncBody');
   if (body) body.innerHTML = '<div style="padding:8px 0;color:' + (color || 'var(--text-dim)') + ';line-height:1.7;">' + html + '</div>';
@@ -4410,17 +4645,20 @@ async function a2aSyncPreview() {
   const st = document.getElementById('a2aSyncStatus');
   a2aSyncBodyHtml('正在从 Agent2API 网关拉取模型目录…');
   try {
-    __a2aPlan = await window.dshManager.planAgent2APISync({});
+    const unroutedChk = document.getElementById('a2aSyncAll');
+    const includeUnrouted = !!(unroutedChk && unroutedChk.checked);
+    __a2aPlan = await window.dshManager.planAgent2APISync({ routedOnly: !includeUnrouted });
     const p = __a2aPlan;
     if (!p || !p.gateway) throw new Error('返回数据异常');
-    const allChk = document.getElementById('a2aSyncAll');
-    const includeAlias = !!(allChk && allChk.checked);
-    const ids = a2aSyncCollectIds(p, includeAlias);
+    const ids = a2aSyncCollectIds(p, includeUnrouted);
     const al = document.getElementById('a2aSyncAll');
-    if (al) al.title = '默认跳过 ' + ((p.aliases && p.aliases.length) || 0) + ' 个别名/档位模型；勾选后一并同步';
+    if (al) {
+      al.title = '当前同步范围：' + (includeUnrouted ? '网关目录内全部可同步模型' : '仅网关已设模型路由（已设账号顺序）的模型')
+        + '；未设路由 ' + ((p.unrouted && p.unrouted.length) || 0) + ' 个不参与同步';
+    }
 
     if (st) {
-      st.textContent = '网关 ' + p.gateway.syncable + ' / ' + p.gateway.totalModels + ' 可同步｜本次待写入 ' + ids.length + ' 条';
+      st.textContent = (p.gateway.routed == null ? '未收窄' : ('已设路由 ' + p.gateway.routed + ' 个')) + '｜可同步 ' + p.gateway.syncable + ' / ' + p.gateway.totalModels + '｜本次待写入 ' + ids.length + ' 条';
       st.style.color = ids.length ? 'var(--warning)' : 'var(--success)';
     }
 
@@ -4433,7 +4671,12 @@ async function a2aSyncPreview() {
       rows.push('<tr><td>WorkBuddy</td><td style="font-size:11px;color:var(--text-dim);word-break:break-all;">' + escapeHtml(wb.file) + (wb.exists ? '' : '（不存在）') + '</td><td>' + wb.localCount + '</td><td><strong>' + wb.missing.length + '</strong></td><td>' + ((wb.aliasMissing || []).length) + '</td><td>' + wb.stale.length + '</td><td>' + wb.drift.length + '</td></tr>');
     }
 
-    let html = '<div>网关 ' + escapeHtml(p.gateway.baseURL) + '｜模型 ' + p.gateway.totalModels + ' 个，可同步 ' + p.gateway.syncable + ' 个，跳过 ' + p.filtered.length + ' 个（纯图像模型、未声明容量上限的自定义端点）</div>';
+    let html = '<div>网关 ' + escapeHtml(p.gateway.baseURL) + '｜模型 ' + p.gateway.totalModels + ' 个，可同步 ' + p.gateway.syncable + ' 个'
+      + (p.gateway.routed == null ? '（未按路由收窄）' : '（仅已设路由，网关共 ' + p.gateway.routed + ' 个已设路由模型）')
+      + '，跳过 ' + p.filtered.length + ' 个（纯图像模型、未声明容量上限的自定义端点）</div>';
+    if (p.unrouted && p.unrouted.length) {
+      html += '<div style="font-size:12px;color:var(--text-dim);">另有 ' + p.unrouted.length + ' 个网关目录模型未配置模型路由，本次不写入；需要时勾选「含未设路由」。</div>';
+    }
     html += '<table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:12px;"><thead><tr style="text-align:left;color:var(--text-dim);"><th>目标</th><th>配置文件</th><th>本地</th><th>待新增</th><th>别名跳过</th><th>网关无对应</th><th>参数差异</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
 
     const newDsh = [];
@@ -4460,6 +4703,7 @@ async function a2aSyncPreview() {
     if (p.warnings && p.warnings.length) {
       html += '<div style="margin-top:6px;color:var(--warning);font-size:12px;">' + p.warnings.map(escapeHtml).join('<br>') + '</div>';
     }
+    if (typeof a2aRenderRouting === 'function') a2aRenderRouting();
     a2aSyncBodyHtml(html);
   } catch (e) {
     if (st) { st.textContent = '检测失败'; st.style.color = 'var(--danger)'; }
@@ -4499,6 +4743,7 @@ async function a2aSyncApply() {
     a2aSyncBodyHtml('<div style="color:var(--success);">✅ 同步完成，共写入 ' + r.written + ' 条</div><div style="margin-top:6px;">' + lines.map(escapeHtml).join('<br>') + '</div>' + bak + '<div style="margin-top:8px;font-size:12px;color:var(--text-dim);">dsh 走配置热加载；若 DSH 模型下拉未出现新模型，请重启 DSH。WorkBuddy 需重启后生效。</div>');
     showToast('✅ 已同步 ' + r.written + ' 条模型路由', 'success');
     __a2aPlan = null;
+    setTimeout(function () { a2aSyncPreview().catch(function () {}); }, 1200);
   } catch (e) {
     a2aSyncBodyHtml('❌ 写入失败：' + escapeHtml((e && e.message) || e), 'var(--danger)');
     showToast('❌ 写入失败：' + ((e && e.message) || e), 'error');
