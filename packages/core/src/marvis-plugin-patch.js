@@ -27,6 +27,8 @@ const FILES = {
   loader: path.join('src', 'hooks', 'loader.mjs'),
   protocol: path.join('src', 'marvis', 'protocol.mjs'),
   fingerprint: path.join('src', 'marvis', 'fingerprint.mjs'),
+  methods: path.join('src', 'hooks', 'methods.mjs'),
+  login: path.join('src', 'marvis', 'login.mjs'),
 };
 
 // ---------------------------------------------------------------------------
@@ -352,6 +354,85 @@ const FP_USKEY_NEW = `export function uskeyOf(businessId = "marvis_client", busI
       const info = busInfo && typeof busInfo === "object" ? busInfo : { reqScene: 1, taskType: "user" }
       const real = String(b.getUskey(businessId, info) ?? "")`;
 
+// ---------------------------------------------------------------------------
+// ⑤ 手动粘贴回调：state 解析加固 + 可读错误（2026-12-25）
+//
+// 现象：面板「QQ 登录（粘贴回调地址）」提交完整回调地址报
+//   「粘贴的内容里没有 state：请重新复制地址栏里那条回调地址。」
+//
+// 根因（读宿主源码确认，不是猜测）：
+//   host/<hash>/login.mjs: `const code = cookieCapture ? params.url : params.code`
+//   Marvis 登录方法没有 cookieCapture，所以宿主传的是 **params.code = 用户粘贴原文**。
+//   面板的 `callbackInput: "code"` 只是输入框语义，不改变原文。也就是说粘贴完整 URL 时
+//   state 是**完好保留**的 —— 正常路径本就能工作。
+//
+// ⚠ 因此**不能**用「取最近一条暂存（takeLatest）」兜底（早期补丁的错误做法）：
+//   它不是兜底而是经常性路径，多账号时会把别人的 guid 取走，token 绑到别人设备，
+//   表现为「新号登录成功、旧号莫名掉线」，且几乎无法溯源。
+//   取不到 state 就明确报错让用户重点一次，也不串号。
+//
+// 真因是地址不完整/被破坏：粘贴截断、只复制了 code、`&amp;` 转义（聊天软件转发常见）、
+// 超过 30 分钟或地址已被用过。
+// ---------------------------------------------------------------------------
+
+const MP_STATEOF_OLD = `export function stateOf(callbackUrl) {
+  try {
+    return new URL(String(callbackUrl)).searchParams.get("state") ?? ""
+  } catch {
+    const m = /[?&]state=([^&\\s#]+)/.exec(String(callbackUrl ?? ""))
+    return m ? m[1] : ""
+  }
+}`;
+
+const MP_STATEOF_NEW = `export function stateOf(callbackUrl) {
+  // [PATCH-MARVIS-CALLBACK-WIN]
+  const raw = String(callbackUrl ?? "").trim()
+  if (!raw) return ""
+  // 先把 HTML 实体还原：从聊天软件/邮件转发的回调地址常被转成 \`&amp;\`，
+  // 这会让 searchParams 把参数名解析成 \`amp;state\`，取值结果为空。
+  const text = raw.replace(/&amp;/gi, "&").replace(/&#0*38;/g, "&")
+  try {
+    const v = new URL(text).searchParams.get("state")
+    if (v) return v
+  } catch {
+    /* 不是合法 URL，走下面的正则兜底 */
+  }
+  const m = /[?&]state=([^&\\s#]+)/.exec(text)
+  return m ? m[1] : ""
+}`;
+
+const MP_CALLBACK_OLD = `          const state = stateOf(pasted)
+          if (!state) {
+            throw new Error("粘贴的内容里没有 state：请重新复制地址栏里那条回调地址。")
+          }
+          // 微信的 state 本身就是 guid，QQ 的只能靠 authorize() 那次暂存
+          const guid =
+            pendingManual.take(state) || (loginType === "WX" && /^[0-9a-f]{32}$/i.test(state) ? state : "")
+          if (!guid) {
+            throw new Error("登录流程已失效（找不到这次登录的设备标识）。请重新点一次登录。")
+          }`;
+
+const MP_CALLBACK_NEW = `          // [PATCH-MARVIS-CALLBACK-WIN] 宿主在 method==="code" 时把「用户提交的原文」当第一个
+          //   参数传进来（login.mjs：\`params.code\`；面板的 \`callbackInput: "code"\` 只是输入框语义，
+          //   粘贴完整 URL 时原文就是那条 URL，state 完好保留）。
+          //
+          //   ⚠ 绝不能用「取最近一条暂存」兜底：多账号时会把别人的 guid 拿走，token 绑到别人
+          //     的设备上 → 表现为「新号登录成功、旧号莫名掉线」（见 newDeviceGuid() 顶部注释）。
+          //     取不到 state 就明确报错让用户重点一次，也不串号。
+          const state = stateOf(pasted)
+          let guid = state ? pendingManual.take(state) : ""
+          // 微信的 state 本身就是 guid（authorizeUrl("WX") 把 guid 直接当 state）
+          if (!guid && loginType === "WX" && /^[0-9a-f]{32}$/i.test(state)) guid = state
+          if (!guid) {
+            const pending = pendingManual.size
+            throw new Error(
+              pending === 0
+                ? "登录流程已失效（当前没有待处理的登录，或已超过 30 分钟）。请在面板里重新点一次登录。"
+                : "登录流程已失效：这条回调与待处理的登录对不上（state 不匹配，可能是粘错了、或那条地址已用过）。" +
+                  "请重新点一次登录，并把**这次**地址栏里的完整回调地址粘回来。",
+            )
+          }`;
+
 /** 补丁条目：id / 标题 / 目标文件 / 已应用特征 / 替换对 */
 const PATCHES = [
   {
@@ -392,6 +473,24 @@ const PATCHES = [
     rules: [
       { name: 'callUpstream-prep', from: HEADER_PREP_OLD, to: HEADER_PREP_NEW },
       { name: 'callUpstream-headers', from: HEADER_OLD, to: HEADER_NEW },
+    ],
+  },
+  {
+    id: 'manual-paste-state',
+    title: '手动粘贴回调：state 解析加固（&amp; 实体）+ 可读错误',
+    file: 'login',
+    detect: (txt) => txt.includes('PATCH-MARVIS-CALLBACK-WIN'),
+    rules: [
+      { name: 'stateOf', from: MP_STATEOF_OLD, to: MP_STATEOF_NEW },
+    ],
+  },
+  {
+    id: 'manual-paste-callback',
+    title: '手动粘贴回调：错误提示区分「无待处理登录 / state 不匹配」',
+    file: 'methods',
+    detect: (txt) => txt.includes('当前没有待处理的登录，或已超过 30 分钟'),
+    rules: [
+      { name: 'callback', from: MP_CALLBACK_OLD, to: MP_CALLBACK_NEW },
     ],
   },
 ];
